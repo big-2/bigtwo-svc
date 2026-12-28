@@ -19,6 +19,12 @@ pub trait PlayerMappingService: Send + Sync {
     /// Get playername by UUID
     async fn get_playername(&self, uuid: &str) -> Option<String>;
 
+    /// Set the avatar design shown for a player
+    async fn set_avatar(&self, uuid: &str, avatar: String);
+
+    /// Get the avatar design a player picked, if any
+    async fn get_avatar(&self, uuid: &str) -> Option<String>;
+
     /// Remove player mapping (when session expires)
     async fn remove_player(&self, uuid: &str) -> bool;
 
@@ -43,12 +49,14 @@ pub enum MappingError {
 /// Uses RwLock for concurrent access with read optimization
 pub struct InMemoryPlayerMappingService {
     uuid_to_playername: Arc<RwLock<HashMap<String, String>>>,
+    uuid_to_avatar: Arc<RwLock<HashMap<String, String>>>,
 }
 
 impl InMemoryPlayerMappingService {
     pub fn new() -> Self {
         Self {
             uuid_to_playername: Arc::new(RwLock::new(HashMap::new())),
+            uuid_to_avatar: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -117,7 +125,20 @@ impl PlayerMappingService for InMemoryPlayerMappingService {
         result
     }
 
+    async fn set_avatar(&self, uuid: &str, avatar: String) {
+        self.uuid_to_avatar
+            .write()
+            .await
+            .insert(uuid.to_string(), avatar);
+    }
+
+    async fn get_avatar(&self, uuid: &str) -> Option<String> {
+        self.uuid_to_avatar.read().await.get(uuid).cloned()
+    }
+
     async fn remove_player(&self, uuid: &str) -> bool {
+        self.uuid_to_avatar.write().await.remove(uuid);
+
         let mut uuid_map = self.uuid_to_playername.write().await;
 
         if let Some(playername) = uuid_map.remove(uuid) {
@@ -247,6 +268,24 @@ mod tests {
         assert!(removed);
 
         assert_eq!(service.get_playername(uuid).await, None);
+    }
+
+    #[tokio::test]
+    async fn test_avatar_is_replaced_and_cleared_with_player() {
+        let service = InMemoryPlayerMappingService::new();
+        let uuid = "550e8400-e29b-41d4-a716-446655440000";
+        service
+            .register_player(uuid.to_string(), "test-player".to_string())
+            .await
+            .unwrap();
+        assert_eq!(service.get_avatar(uuid).await, None);
+
+        service.set_avatar(uuid, "dragon".to_string()).await;
+        service.set_avatar(uuid, "teapot".to_string()).await;
+        assert_eq!(service.get_avatar(uuid).await, Some("teapot".to_string()));
+
+        service.remove_player(uuid).await;
+        assert_eq!(service.get_avatar(uuid).await, None);
     }
 
     #[tokio::test]

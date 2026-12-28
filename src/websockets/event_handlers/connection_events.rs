@@ -194,6 +194,13 @@ impl ConnectionEventHandlers {
                 room.get_ready_players().clone(),
                 room.host_uuid.clone(),
                 room.get_connected_players().clone(),
+            )
+            .with_avatars(
+                PlayerMappingUtils::build_uuid_to_avatar_mapping(
+                    &self.player_mapping,
+                    room.get_player_uuids(),
+                )
+                .await,
             );
 
             MessageBroadcaster::broadcast_to_players(
@@ -256,6 +263,13 @@ impl ConnectionEventHandlers {
                 room.get_ready_players().clone(),
                 room.host_uuid.clone(),
                 room.get_connected_players().clone(),
+            )
+            .with_avatars(
+                PlayerMappingUtils::build_uuid_to_avatar_mapping(
+                    &self.player_mapping,
+                    room.get_player_uuids(),
+                )
+                .await,
             );
 
             MessageBroadcaster::broadcast_to_players(

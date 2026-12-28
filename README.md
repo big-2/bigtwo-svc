@@ -104,6 +104,7 @@ src/
 **Session Management**
 - `POST /session` - Create new session with auto-generated username
 - `GET /session/validate` - Validate session (requires X-Session-ID header)
+- `POST /session/avatar` - Save the avatar design the player picked (authenticated)
 
 **Room Management**
 - `POST /room` - Create room (returns pet-name ID)

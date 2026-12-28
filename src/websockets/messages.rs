@@ -64,6 +64,9 @@ pub struct PlayersListPayload {
     pub players: Vec<String>,
     /// Mapping from UUID to display name for UI resolution
     pub mapping: std::collections::HashMap<String, String>,
+    /// Avatar design keyed by UUID, for players who picked one
+    #[serde(default)]
+    pub avatars: std::collections::HashMap<String, String>,
     /// UUIDs of bot players in the room
     pub bot_uuids: Vec<String>,
     /// Bot difficulty keyed by bot UUID so clients can render bot state without inference
@@ -159,6 +162,7 @@ impl WebSocketMessage {
         let payload = PlayersListPayload {
             players,
             mapping,
+            avatars: std::collections::HashMap::new(),
             bot_uuids,
             bot_difficulties,
             ready_players,
@@ -169,6 +173,12 @@ impl WebSocketMessage {
             MessageType::PlayersList,
             serde_json::to_value(payload).unwrap(),
         )
+    }
+
+    /// Add avatar designs to a PLAYERS_LIST message
+    pub fn with_avatars(mut self, avatars: std::collections::HashMap<String, String>) -> Self {
+        self.payload["avatars"] = serde_json::json!(avatars);
+        self
     }
 
     /// Create a HOST_CHANGE message
@@ -324,6 +334,13 @@ mod tests {
         let s = serde_json::to_string(&m).unwrap();
         let back: WebSocketMessage = serde_json::from_str(&s).unwrap();
         assert!(matches!(back.message_type, MessageType::PlayersList));
+
+        // players_list avatars
+        assert_eq!(m.payload["avatars"], serde_json::json!({}));
+        let avatars = std::collections::HashMap::from([("u1".to_string(), "dragon".to_string())]);
+        let m = m.with_avatars(avatars);
+        assert_eq!(m.payload["avatars"]["u1"], "dragon");
+        assert_eq!(m.payload["mapping"]["u1"], "Alice");
 
         // error
         let e = WebSocketMessage::error("oops".to_string());

@@ -16,6 +16,12 @@ pub struct SessionResponse {
     pub username: String,
 }
 
+/// Request payload for choosing an avatar
+#[derive(Debug, Deserialize)]
+pub struct SetAvatarRequest {
+    pub avatar: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

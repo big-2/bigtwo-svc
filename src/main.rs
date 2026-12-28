@@ -253,6 +253,13 @@ async fn main() {
             )),
         )
         .route(
+            "/session/avatar",
+            post(session::set_avatar).layer(middleware::from_fn_with_state(
+                app_state.clone(),
+                session::jwt_auth,
+            )),
+        )
+        .route(
             "/room",
             post(room::create_room).layer(middleware::from_fn_with_state(
                 app_state.clone(),
