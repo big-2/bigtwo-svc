@@ -310,7 +310,12 @@ async fn handle_websocket_connection(
     if let Ok(Some(room)) = app_state.room_service.get_room(&room_id).await {
         let mut mapping: std::collections::HashMap<String, String> =
             std::collections::HashMap::new();
+        let mut avatars: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
         for uuid in room.get_player_uuids() {
+            if let Some(avatar) = app_state.session_service.get_avatar(uuid).await {
+                avatars.insert(uuid.clone(), avatar);
+            }
             // Use session_service which has database fallback for persistent usernames
             if let Some(name) = app_state.session_service.get_playername_by_uuid(uuid).await {
                 mapping.insert(uuid.clone(), name);
@@ -337,7 +342,8 @@ async fn handle_websocket_connection(
             room.get_ready_players().clone(),
             room.host_uuid.clone(),
             room.get_connected_players().clone(),
-        );
+        )
+        .with_avatars(avatars);
         if let Ok(message_json) = serde_json::to_string(&initial_message) {
             pending_outbound_messages.push(message_json);
             debug!(

@@ -183,13 +183,14 @@ impl SessionRepository for PostgresSessionRepository {
         debug!(session_id = %session.id, username = %session.username, "Creating session in database");
 
         sqlx::query(
-            "INSERT INTO user_sessions (id, username, created_at, expires_at, last_accessed) VALUES ($1, $2, $3, $4, $5)"
+            "INSERT INTO user_sessions (id, username, created_at, expires_at, last_accessed, avatar) VALUES ($1, $2, $3, $4, $5, $6)"
         )
         .bind(&session.id)
         .bind(&session.username)
         .bind(session.created_at)
         .bind(session.expires_at)
         .bind(session.last_accessed)
+        .bind(&session.avatar)
         .execute(&self.pool)
         .await
         .map_err(|e| {
@@ -206,7 +207,7 @@ impl SessionRepository for PostgresSessionRepository {
         debug!(session_id = %session_id, "Fetching session from database");
 
         let row = sqlx::query(
-            "SELECT id, username, created_at, expires_at, last_accessed FROM user_sessions WHERE id = $1"
+            "SELECT id, username, created_at, expires_at, last_accessed, avatar FROM user_sessions WHERE id = $1"
         )
         .bind(session_id)
         .fetch_optional(&self.pool)
@@ -224,6 +225,7 @@ impl SessionRepository for PostgresSessionRepository {
                     created_at: row.get("created_at"),
                     expires_at: row.get("expires_at"),
                     last_accessed: row.get("last_accessed"),
+                    avatar: row.get("avatar"),
                 };
                 debug!(session_id = %session_id, username = %session.username, "Session found in database");
                 Some(session)
@@ -242,12 +244,13 @@ impl SessionRepository for PostgresSessionRepository {
         debug!(session_id = %session.id, "Updating session in database");
 
         let result = sqlx::query(
-            "UPDATE user_sessions SET username = $2, expires_at = $3, last_accessed = $4 WHERE id = $1"
+            "UPDATE user_sessions SET username = $2, expires_at = $3, last_accessed = $4, avatar = $5 WHERE id = $1"
         )
         .bind(&session.id)
         .bind(&session.username)
         .bind(session.expires_at)
         .bind(session.last_accessed)
+        .bind(&session.avatar)
         .execute(&self.pool)
         .await
         .map_err(|e| {

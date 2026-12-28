@@ -168,6 +168,7 @@ API endpoints are considered stable. Do not modify routes or message formats unl
 ### REST (session-based auth via X-Session-ID header)
 - `POST /session` - Create session with auto-generated username
 - `GET /session/validate` - Validate session (authenticated)
+- `POST /session/avatar` - Save the avatar design the player picked (authenticated)
 - `POST /room` - Create room (returns pet-name ID)
 - `GET /rooms` - List all rooms
 - `GET /room/{id}` - Get room details

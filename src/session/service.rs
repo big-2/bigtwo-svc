@@ -12,6 +12,20 @@ use super::{
 };
 use crate::{shared::AppError, user::PlayerMappingService};
 
+const MAX_AVATAR_LEN: usize = 32;
+
+/// Avatar ids are short lowercase slugs such as `red-envelope`.
+///
+/// The catalogue of designs lives in the client, so new designs do not need a
+/// backend release; clients fall back to a default for ids they do not know.
+fn is_valid_avatar_id(avatar: &str) -> bool {
+    !avatar.is_empty()
+        && avatar.len() <= MAX_AVATAR_LEN
+        && avatar
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
 /// Service for handling session business logic
 pub struct SessionService {
     session_creator: SessionCreator,
@@ -91,6 +105,21 @@ impl SessionService {
                     return Err(AppError::Unauthorized("Session has expired".to_string()));
                 }
 
+                // Rooms read avatars from the in-memory mapping, so restore it
+                // for sessions that outlived a server restart.
+                if let Some(avatar) = session_model.avatar {
+                    if self
+                        .player_mapping
+                        .get_avatar(&claims.session_id)
+                        .await
+                        .is_none()
+                    {
+                        self.player_mapping
+                            .set_avatar(&claims.session_id, avatar)
+                            .await;
+                    }
+                }
+
                 debug!(
                     username = %claims.username,
                     session_id = %claims.session_id,
@@ -161,6 +190,33 @@ impl SessionService {
 
         debug!(session_id = %session_id, "Session expiration extended successfully");
         Ok(())
+    }
+
+    /// Saves the avatar design a player picked
+    #[instrument(skip(self))]
+    pub async fn set_avatar(&self, session_id: &str, avatar: &str) -> Result<(), AppError> {
+        if !is_valid_avatar_id(avatar) {
+            return Err(AppError::BadRequest("Invalid avatar".to_string()));
+        }
+
+        let mut session = self
+            .repository
+            .get_session(session_id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("Session not found".to_string()))?;
+
+        session.avatar = Some(avatar.to_string());
+        self.repository.update_session(&session).await?;
+        self.player_mapping
+            .set_avatar(session_id, avatar.to_string())
+            .await;
+
+        Ok(())
+    }
+
+    /// Gets the avatar design a player picked, if any
+    pub async fn get_avatar(&self, session_id: &str) -> Option<String> {
+        self.player_mapping.get_avatar(session_id).await
     }
 
     /// Cleans up expired sessions from the database
@@ -330,6 +386,45 @@ mod tests {
         // Should fail validation after revocation
         let result = service.validate_session(&session_response.session_id).await;
         assert!(matches!(result, Err(AppError::Unauthorized(_))));
+    }
+
+    #[tokio::test]
+    async fn test_set_avatar_survives_restart() {
+        let repo = Arc::new(InMemorySessionRepository::new());
+        let service =
+            SessionService::new(repo.clone(), Arc::new(InMemoryPlayerMappingService::new()));
+        let token = service.create_session().await.unwrap().session_id;
+        let id = service.validate_session(&token).await.unwrap().session_id;
+        assert_eq!(service.get_avatar(&id).await, None);
+
+        service.set_avatar(&id, "red-envelope").await.unwrap();
+        assert_eq!(service.get_avatar(&id).await.unwrap(), "red-envelope");
+
+        // Same stored sessions, empty in-memory mapping
+        let restarted = SessionService::new(repo, Arc::new(InMemoryPlayerMappingService::new()));
+        restarted.validate_session(&token).await.unwrap();
+        assert_eq!(restarted.get_avatar(&id).await.unwrap(), "red-envelope");
+    }
+
+    #[tokio::test]
+    async fn test_set_avatar_rejects_invalid_ids() {
+        let service = SessionService::new(
+            Arc::new(InMemorySessionRepository::new()),
+            Arc::new(InMemoryPlayerMappingService::new()),
+        );
+        let token = service.create_session().await.unwrap().session_id;
+        let id = service.validate_session(&token).await.unwrap().session_id;
+
+        for bad in ["", "Dragon", "<script>", "a b", "龍", &"a".repeat(33)] {
+            assert!(
+                matches!(
+                    service.set_avatar(&id, bad).await,
+                    Err(AppError::BadRequest(_))
+                ),
+                "accepted {bad:?}"
+            );
+        }
+        assert_eq!(service.get_avatar(&id).await, None);
     }
 
     #[tokio::test]

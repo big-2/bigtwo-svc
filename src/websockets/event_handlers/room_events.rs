@@ -40,7 +40,11 @@ impl RoomEventHandlers {
 
     pub async fn handle_player_joined(&self, room_id: &str) -> Result<(), RoomEventError> {
         debug!(room_id = %room_id, "Handling player joined event");
+        self.broadcast_players_list(room_id).await
+    }
 
+    /// Send the current PLAYERS_LIST to everyone in the room
+    pub async fn broadcast_players_list(&self, room_id: &str) -> Result<(), RoomEventError> {
         let room = RoomQueryUtils::get_room_or_error(&self.room_service, room_id).await?;
 
         let mapping = PlayerMappingUtils::build_uuid_to_name_mapping(
@@ -60,6 +64,13 @@ impl RoomEventHandlers {
             room.get_ready_players().clone(),
             room.host_uuid.clone(),
             room.get_connected_players().clone(),
+        )
+        .with_avatars(
+            PlayerMappingUtils::build_uuid_to_avatar_mapping(
+                &self.player_mapping,
+                room.get_player_uuids(),
+            )
+            .await,
         );
 
         MessageBroadcaster::broadcast_to_players(
@@ -72,7 +83,7 @@ impl RoomEventHandlers {
         debug!(
             room_id = %room_id,
             players_notified = room.get_player_uuids().len(),
-            "Player joined notification sent to all room players"
+            "PLAYERS_LIST sent to all room players"
         );
 
         Ok(())
@@ -126,6 +137,13 @@ impl RoomEventHandlers {
             room.get_ready_players().clone(),
             room.host_uuid.clone(),
             room.get_connected_players().clone(),
+        )
+        .with_avatars(
+            PlayerMappingUtils::build_uuid_to_avatar_mapping(
+                &self.player_mapping,
+                room.get_player_uuids(),
+            )
+            .await,
         );
         MessageBroadcaster::broadcast_to_players(
             &self.connection_manager,
@@ -245,6 +263,13 @@ impl RoomEventHandlers {
             room.get_ready_players().clone(),
             room.host_uuid.clone(),
             room.get_connected_players().clone(),
+        )
+        .with_avatars(
+            PlayerMappingUtils::build_uuid_to_avatar_mapping(
+                &self.player_mapping,
+                room.get_player_uuids(),
+            )
+            .await,
         );
         MessageBroadcaster::broadcast_to_players(
             &self.connection_manager,
@@ -309,6 +334,13 @@ impl RoomEventHandlers {
             room.get_ready_players().clone(),
             room.host_uuid.clone(),
             room.get_connected_players().clone(),
+        )
+        .with_avatars(
+            PlayerMappingUtils::build_uuid_to_avatar_mapping(
+                &self.player_mapping,
+                room.get_player_uuids(),
+            )
+            .await,
         );
         MessageBroadcaster::broadcast_to_players(
             &self.connection_manager,
@@ -369,6 +401,13 @@ impl RoomEventHandlers {
             room.get_ready_players().clone(),
             room.host_uuid.clone(),
             room.get_connected_players().clone(),
+        )
+        .with_avatars(
+            PlayerMappingUtils::build_uuid_to_avatar_mapping(
+                &self.player_mapping,
+                room.get_player_uuids(),
+            )
+            .await,
         );
         MessageBroadcaster::broadcast_to_players(
             &self.connection_manager,
