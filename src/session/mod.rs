@@ -1,5 +1,5 @@
 // Public API - what other modules can use
-pub use handlers::{create_session, get_online_count, validate_session};
+pub use handlers::{create_session, get_online_count, set_avatar, validate_session};
 pub use middleware::jwt_auth;
 pub use types::SessionClaims;
 

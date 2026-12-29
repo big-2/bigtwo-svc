@@ -57,7 +57,7 @@ Configuration behavior:
 
 - Use PostgreSQL if `DATABASE_URL` is set
 - Otherwise fall back to in-memory storage
-- If `DATABASE_URL` is set but the database is unreachable or migration 009 is missing, the server exits instead of falling back
+- If `DATABASE_URL` is set but the database is unreachable or migration 010 is missing, the server exits instead of falling back
 - With PostgreSQL, rooms, bots, active games, and room scoreboards survive restarts. `AppState::ensure_room_active` (`src/room/runtime.rs`) restores a room on first use; call it before acting on a room from any new entry point
 - External AI inference is optional. If `AI_BOT_SERVICE_URL` is unset, AI difficulty bots log a warning and fall back to `BasicBotStrategy`.
 - When configuring external AI inference, `AI_BOT_SERVICE_PREDICT_PATH` defaults to `/api/v1/predict` and `AI_BOT_HTTP_TIMEOUT_MS` defaults to `1200`.
@@ -172,6 +172,7 @@ API endpoints are considered stable. Do not modify routes or message formats unl
 ### REST (session-based auth via X-Session-ID header)
 - `POST /session` - Create session with auto-generated username
 - `GET /session/validate` - Validate session (authenticated)
+- `POST /session/avatar` - Save the avatar design the player picked (authenticated)
 - `POST /room` - Create room (returns pet-name ID)
 - `GET /rooms` - List all rooms
 - `GET /room/{id}` - Get room details

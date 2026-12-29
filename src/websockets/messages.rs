@@ -64,6 +64,9 @@ pub struct PlayersListPayload {
     pub players: Vec<String>,
     /// Mapping from UUID to display name for UI resolution
     pub mapping: std::collections::HashMap<String, String>,
+    /// Avatar design keyed by UUID, for players who picked one
+    #[serde(default)]
+    pub avatars: std::collections::HashMap<String, String>,
     /// UUIDs of bot players in the room
     pub bot_uuids: Vec<String>,
     /// Bot difficulty keyed by bot UUID so clients can render bot state without inference
@@ -103,6 +106,11 @@ pub struct GameStartedPayload {
     pub player_list: Vec<String>,
     pub card_counts: std::collections::HashMap<String, usize>, // UUID -> card count
     pub last_plays_by_player: std::collections::HashMap<String, Vec<String>>, // UUID -> last played cards
+    /// The play to beat and who made it. Only set when rejoining a game in progress.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_played_cards: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_played_by: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -159,6 +167,7 @@ impl WebSocketMessage {
         let payload = PlayersListPayload {
             players,
             mapping,
+            avatars: std::collections::HashMap::new(),
             bot_uuids,
             bot_difficulties,
             ready_players,
@@ -169,6 +178,12 @@ impl WebSocketMessage {
             MessageType::PlayersList,
             serde_json::to_value(payload).unwrap(),
         )
+    }
+
+    /// Add avatar designs to a PLAYERS_LIST message
+    pub fn with_avatars(mut self, avatars: std::collections::HashMap<String, String>) -> Self {
+        self.payload["avatars"] = serde_json::json!(avatars);
+        self
     }
 
     /// Create a HOST_CHANGE message
@@ -221,11 +236,20 @@ impl WebSocketMessage {
             player_list,
             card_counts,
             last_plays_by_player,
+            last_played_cards: None,
+            last_played_by: None,
         };
         Self::new(
             MessageType::GameStarted,
             serde_json::to_value(payload).unwrap(),
         )
+    }
+
+    /// Add the play to beat to a GAME_STARTED message, for a player rejoining mid-game
+    pub fn with_last_play(mut self, player: &str, cards: &[String]) -> Self {
+        self.payload["last_played_by"] = serde_json::json!(player);
+        self.payload["last_played_cards"] = serde_json::json!(cards);
+        self
     }
 
     /// Create a MOVE_PLAYED message
@@ -333,6 +357,13 @@ mod tests {
         let s = serde_json::to_string(&m).unwrap();
         let back: WebSocketMessage = serde_json::from_str(&s).unwrap();
         assert!(matches!(back.message_type, MessageType::PlayersList));
+
+        // players_list avatars
+        assert_eq!(m.payload["avatars"], serde_json::json!({}));
+        let avatars = std::collections::HashMap::from([("u1".to_string(), "dragon".to_string())]);
+        let m = m.with_avatars(avatars);
+        assert_eq!(m.payload["avatars"]["u1"], "dragon");
+        assert_eq!(m.payload["mapping"]["u1"], "Alice");
 
         // error
         let e = WebSocketMessage::error("oops".to_string());

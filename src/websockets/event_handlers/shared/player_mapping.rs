@@ -17,6 +17,19 @@ impl PlayerMappingUtils {
         mapping
     }
 
+    pub async fn build_uuid_to_avatar_mapping(
+        player_mapping: &Arc<dyn PlayerMappingService>,
+        uuids: &[String],
+    ) -> HashMap<String, String> {
+        let mut avatars = HashMap::new();
+        for uuid in uuids {
+            if let Some(avatar) = player_mapping.get_avatar(uuid).await {
+                avatars.insert(uuid.clone(), avatar);
+            }
+        }
+        avatars
+    }
+
     pub async fn get_player_name(
         player_mapping: &Arc<dyn PlayerMappingService>,
         uuid: &str,

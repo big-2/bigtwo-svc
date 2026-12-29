@@ -311,7 +311,12 @@ async fn handle_websocket_connection(
     if let Ok(Some(room)) = app_state.room_service.get_room(&room_id).await {
         let mut mapping: std::collections::HashMap<String, String> =
             std::collections::HashMap::new();
+        let mut avatars: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
         for uuid in room.get_player_uuids() {
+            if let Some(avatar) = app_state.session_service.get_avatar(uuid).await {
+                avatars.insert(uuid.clone(), avatar);
+            }
             // Use session_service which has database fallback for persistent usernames
             if let Some(name) = app_state.session_service.get_playername_by_uuid(uuid).await {
                 mapping.insert(uuid.clone(), name);
@@ -338,7 +343,8 @@ async fn handle_websocket_connection(
             room.get_ready_players().clone(),
             room.host_uuid.clone(),
             room.get_connected_players().clone(),
-        );
+        )
+        .with_avatars(avatars);
         if let Ok(message_json) = serde_json::to_string(&initial_message) {
             pending_outbound_messages.push(message_json);
             debug!(
@@ -513,37 +519,37 @@ fn build_reconnect_hydration_messages(
             .collect()
     };
 
-    let mut messages = vec![WebSocketMessage::game_started(
+    let game_started = WebSocketMessage::game_started(
         game.current_player_turn().clone(),
         player.cards.iter().map(|card| card.to_string()).collect(),
         game.players().iter().map(|p| p.uuid.clone()).collect(),
         card_counts,
         last_plays_by_player,
-    )];
+    );
 
     let last_cards = game
         .last_non_pass_cards()
         .iter()
         .map(|c| c.to_string())
         .collect::<Vec<_>>();
-    if !table_clear && !last_cards.is_empty() {
-        if let Some(last_player_uuid) = game.last_non_pass_player_uuid() {
-            let remaining_cards = game
-                .players()
-                .iter()
-                .find(|p| p.uuid == last_player_uuid)
-                .map(|p| p.cards.len())
-                .unwrap_or(0);
+    let last_player_uuid = match game.last_non_pass_player_uuid() {
+        Some(uuid) if !table_clear => uuid,
+        _ => return vec![game_started],
+    };
+    let remaining_cards = game
+        .players()
+        .iter()
+        .find(|p| p.uuid == last_player_uuid)
+        .map(|p| p.cards.len())
+        .unwrap_or(0);
 
-            messages.push(WebSocketMessage::move_played(
-                last_player_uuid,
-                last_cards,
-                remaining_cards,
-            ));
-        }
-    }
-
-    messages
+    vec![
+        game_started.with_last_play(&last_player_uuid, &last_cards),
+        WebSocketMessage::move_played(last_player_uuid, last_cards, remaining_cards),
+        // Clients clear the turn on MOVE_PLAYED and wait for the TURN_CHANGE that follows
+        // it in live play. Without it a reconnecting player can never act.
+        WebSocketMessage::turn_change(game.current_player_turn()),
+    ]
 }
 
 #[cfg(test)]
@@ -669,6 +675,58 @@ mod tests {
         let messages = build_reconnect_hydration_messages(&game, "alice");
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].message_type, MessageType::GameStarted);
+        assert!(messages[0].payload.get("last_played_by").is_none());
+    }
+
+    #[test]
+    fn reconnect_hydration_ends_with_turn_after_last_play() {
+        let alice_play = Card::new(Rank::Three, Suit::Diamonds);
+        let mut game = Game::new(
+            "room-1".to_string(),
+            vec![
+                Player {
+                    name: "Alice".to_string(),
+                    uuid: "alice".to_string(),
+                    cards: vec![alice_play, Card::new(Rank::Ace, Suit::Spades)],
+                },
+                Player {
+                    name: "Bob".to_string(),
+                    uuid: "bob".to_string(),
+                    cards: vec![Card::new(Rank::Four, Suit::Clubs)],
+                },
+            ],
+            0,
+            0,
+            vec![],
+            std::collections::HashMap::new(),
+        );
+
+        game.play_cards("alice", &[alice_play]).unwrap();
+        assert_hydrated_turn(&game, "bob");
+
+        // Everyone else passed, so Alice leads the next trick.
+        game.play_cards("bob", &[]).unwrap();
+        assert_hydrated_turn(&game, "alice");
+    }
+
+    fn assert_hydrated_turn(game: &Game, expected_player: &str) {
+        let messages = build_reconnect_hydration_messages(game, "alice");
+        let types: Vec<_> = messages.iter().map(|m| m.message_type.clone()).collect();
+        assert_eq!(
+            types,
+            vec![
+                MessageType::GameStarted,
+                MessageType::MovePlayed,
+                MessageType::TurnChange
+            ]
+        );
+        assert_eq!(messages[0].payload["last_played_by"], "alice");
+        assert_eq!(
+            messages[0].payload["last_played_cards"],
+            serde_json::json!(["3D"])
+        );
+        assert_eq!(messages[1].payload["player"], "alice");
+        assert_eq!(messages[2].payload["player"], expected_player);
     }
 
     fn game_after_passes(passes: usize) -> Game {
@@ -699,7 +757,7 @@ mod tests {
     #[test]
     fn reconnect_hydration_restores_last_play_mid_round() {
         let messages = build_reconnect_hydration_messages(&game_after_passes(2), "alice");
-        assert_eq!(messages.len(), 2);
+        assert_eq!(messages.len(), 3);
         assert_eq!(messages[1].message_type, MessageType::MovePlayed);
     }
 

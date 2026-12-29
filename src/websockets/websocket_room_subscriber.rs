@@ -127,6 +127,9 @@ impl RoomEventHandler for WebSocketRoomSubscriber {
                     .handle_player_ready_toggled(room_id, &player, is_ready)
                     .await
             }
+            RoomEvent::PlayerAvatarChanged { player: _ } => {
+                self.room_handlers.broadcast_players_list(room_id).await
+            }
             RoomEvent::StatsUpdated { room_stats } => {
                 // Broadcast stats update to all connected players
                 let room = match self.room_handlers.room_service.get_room(room_id).await {

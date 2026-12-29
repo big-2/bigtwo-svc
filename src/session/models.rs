@@ -11,6 +11,8 @@ pub struct SessionModel {
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
     pub last_accessed: Option<DateTime<Utc>>, // When session was last used (nullable for existing rows)
+    #[serde(default)]
+    pub avatar: Option<String>, // Avatar design the player picked, if any
 }
 
 impl SessionModel {
@@ -26,6 +28,7 @@ impl SessionModel {
             created_at: now,
             expires_at,
             last_accessed: Some(now),
+            avatar: None,
         }
     }
 

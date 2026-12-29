@@ -53,7 +53,7 @@ impl AppState {
         }
         for uuid in room.get_player_uuids() {
             if !BotPlayer::is_bot_uuid(uuid) {
-                // Loads the name from the stored session into the player mapping
+                // Loads the name and avatar from the stored session into the player mapping
                 self.session_service.get_playername_by_uuid(uuid).await;
             }
         }
@@ -206,7 +206,8 @@ mod tests {
 
     /// One human and three easy bots seated in an active room.
     async fn seat_room(state: &AppState, pool: &PgPool) -> (String, String) {
-        let session = SessionModel::new("alice".to_string(), 1);
+        let mut session = SessionModel::new("alice".to_string(), 1);
+        session.avatar = Some("teapot".to_string());
         PostgresSessionRepository::new(pool.clone())
             .create_session(&session)
             .await
@@ -317,6 +318,10 @@ mod tests {
         assert_eq!(
             new.player_mapping.get_playername(&human).await.as_deref(),
             Some("alice")
+        );
+        assert_eq!(
+            new.player_mapping.get_avatar(&human).await.as_deref(),
+            Some("teapot")
         );
         assert!(!new.ensure_room_active("no-such-room").await.unwrap());
     }
