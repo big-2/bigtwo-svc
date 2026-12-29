@@ -57,6 +57,8 @@ Configuration behavior:
 
 - Use PostgreSQL if `DATABASE_URL` is set
 - Otherwise fall back to in-memory storage
+- If `DATABASE_URL` is set but the database is unreachable or migration 009 is missing, the server exits instead of falling back
+- With PostgreSQL, rooms, bots, active games, and room scoreboards survive restarts. `AppState::ensure_room_active` (`src/room/runtime.rs`) restores a room on first use; call it before acting on a room from any new entry point
 - External AI inference is optional. If `AI_BOT_SERVICE_URL` is unset, AI difficulty bots log a warning and fall back to `BasicBotStrategy`.
 - When configuring external AI inference, `AI_BOT_SERVICE_PREDICT_PATH` defaults to `/api/v1/predict` and `AI_BOT_HTTP_TIMEOUT_MS` defaults to `1200`.
 
@@ -83,7 +85,9 @@ src/
 │   └── models.rs, types.rs  # Data structures
 ├── room/                     # Owns room lifecycle. Room creation, join, leave, and room metadata belong here.
 │   ├── handlers.rs          # REST endpoints: create, join, list, get
-│   ├── repository.rs        # In-memory storage (uses pet-name IDs)
+│   ├── repository.rs        # Repository trait + in-memory storage (uses pet-name IDs)
+│   ├── postgres_repository.rs # PostgreSQL storage
+│   ├── runtime.rs           # Starts room listeners, restores rooms after a restart
 │   ├── service.rs           # Business logic
 │   └── models.rs, types.rs  # Data structures
 ├── game/                     # Owns game rules and state. Only this module may modify game state.

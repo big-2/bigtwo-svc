@@ -5,7 +5,10 @@ use tracing::{debug, info};
 
 use crate::shared::AppError;
 
-use super::types::{BotDifficulty, BotPlayer};
+use super::{
+    repository::BotRepository,
+    types::{BotDifficulty, BotPlayer},
+};
 
 pub const MAX_BOTS_PER_ROOM: usize = 3;
 
@@ -14,13 +17,51 @@ pub const MAX_BOTS_PER_ROOM: usize = 3;
 pub struct BotManager {
     /// Map of bot UUID to bot player
     bots: Arc<RwLock<HashMap<String, BotPlayer>>>,
+    /// Durable copy, when a database is configured
+    repository: Option<Arc<dyn BotRepository>>,
 }
 
 impl BotManager {
     pub fn new() -> Self {
         Self {
             bots: Arc::new(RwLock::new(HashMap::new())),
+            repository: None,
         }
+    }
+
+    #[allow(dead_code)] // Used by the binary target when PostgreSQL is configured.
+    pub fn with_repository(repository: Arc<dyn BotRepository>) -> Self {
+        Self {
+            repository: Some(repository),
+            ..Self::new()
+        }
+    }
+
+    /// Load a room's stored bots into memory, discarding any that never got a seat
+    /// or lost it just before a restart.
+    pub async fn restore_bots(
+        &self,
+        room_id: &str,
+        seated_uuids: &[String],
+    ) -> Result<Vec<BotPlayer>, AppError> {
+        let Some(repository) = &self.repository else {
+            return Ok(self.get_bots_in_room(room_id).await);
+        };
+
+        let (seated, unseated): (Vec<_>, Vec<_>) = repository
+            .load_bots_in_room(room_id)
+            .await?
+            .into_iter()
+            .partition(|bot| seated_uuids.contains(&bot.uuid));
+        for bot in unseated {
+            repository.delete_bot(&bot.uuid).await?;
+        }
+
+        let mut bots = self.bots.write().await;
+        for bot in &seated {
+            bots.insert(bot.uuid.clone(), bot.clone());
+        }
+        Ok(seated)
     }
 
     /// Create a new bot for a room
@@ -52,6 +93,10 @@ impl BotManager {
             "Creating new bot"
         );
 
+        if let Some(repository) = &self.repository {
+            repository.save_bot(&bot).await?;
+        }
+
         // Store the bot
         let mut bots = self.bots.write().await;
         bots.insert(bot.uuid.clone(), bot.clone());
@@ -68,6 +113,10 @@ impl BotManager {
     /// Remove a bot
     pub async fn remove_bot(&self, bot_uuid: &str) -> Result<(), AppError> {
         info!(bot_uuid = %bot_uuid, "Removing bot");
+
+        if let Some(repository) = &self.repository {
+            repository.delete_bot(bot_uuid).await?;
+        }
 
         let mut bots = self.bots.write().await;
         if bots.remove(bot_uuid).is_none() {
@@ -110,6 +159,10 @@ impl BotManager {
     /// Remove all bots from a room (called when room is deleted)
     pub async fn remove_all_bots_in_room(&self, room_id: &str) -> Result<(), AppError> {
         info!(room_id = %room_id, "Removing all bots from room");
+
+        if let Some(repository) = &self.repository {
+            repository.delete_bots_in_room(room_id).await?;
+        }
 
         let mut bots = self.bots.write().await;
         let bot_uuids: Vec<String> = bots

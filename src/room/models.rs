@@ -5,13 +5,14 @@ use sqlx::FromRow;
 /// Database model for rooms table
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
 pub struct RoomModel {
-    pub id: String,                      // Random pet name generated ID
-    pub host_uuid: Option<String>,       // UUID of room host
-    pub status: String,                  // "ONLINE" or "OFFLINE"
-    pub player_uuids: Vec<String>,       // List of player UUIDs in this room (for internal use)
-    pub ready_players: Vec<String>,      // List of player UUIDs who are ready to start
-    pub connected_players: Vec<String>,  // Players currently connected via WebSocket
-    pub created_at: DateTime<Utc>,       // When the room was created
+    pub id: String,                 // Random pet name generated ID
+    pub host_uuid: Option<String>,  // UUID of room host
+    pub status: String,             // "ONLINE" or "OFFLINE"
+    pub player_uuids: Vec<String>,  // List of player UUIDs in this room (for internal use)
+    pub ready_players: Vec<String>, // List of player UUIDs who are ready to start
+    #[sqlx(default)] // Not stored: only this process knows its open sockets
+    pub connected_players: Vec<String>, // Players currently connected via WebSocket
+    pub created_at: DateTime<Utc>,  // When the room was created
     pub last_activity_at: DateTime<Utc>, // Last time there was activity in the room
 }
 
@@ -67,6 +68,21 @@ impl RoomModel {
         // Also remove from ready list when player leaves
         self.ready_players.retain(|p| p != player_uuid);
         self.connected_players.retain(|p| p != player_uuid);
+    }
+
+    /// Remove a player, handing the room to the next human if the host left.
+    /// Returns false when no humans remain, meaning the room should be deleted.
+    pub fn remove_player_and_reassign_host(&mut self, player_uuid: &str) -> bool {
+        self.remove_player(player_uuid);
+        let next_human = self
+            .player_uuids
+            .iter()
+            .find(|uuid| !crate::bot::types::BotPlayer::is_bot_uuid(uuid))
+            .cloned();
+        if self.host_uuid.as_deref() == Some(player_uuid) {
+            self.host_uuid = next_human.clone();
+        }
+        next_human.is_some()
     }
 
     /// Mark a player as ready

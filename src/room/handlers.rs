@@ -13,13 +13,9 @@ use super::{
     },
 };
 use crate::{
-    bot::BotRoomSubscriber,
-    event::{RoomEvent, RoomSubscription},
-    game::GameEventRoomSubscriber,
+    event::RoomEvent,
     session::SessionClaims,
     shared::{AppError, AppState},
-    stats::service::StatsRoomSubscriber,
-    websockets::WebSocketRoomSubscriber,
 };
 
 async fn room_response_from_model(
@@ -28,8 +24,8 @@ async fn room_response_from_model(
 ) -> RoomResponse {
     let host_uuid = room_model.host_uuid.clone().unwrap_or_default();
     let host_name = state
-        .player_mapping
-        .get_playername(&host_uuid)
+        .session_service
+        .get_playername_by_uuid(&host_uuid)
         .await
         .unwrap_or(host_uuid);
 
@@ -68,79 +64,11 @@ pub async fn create_room(
     let service = Arc::clone(&state.room_service);
     let room_model = service.create_room(request).await?;
 
-    // Set up WebSocket subscription for this room at the composition edge
-    let subscriber_room_service = Arc::clone(&state.room_service);
-    let room_subscriber = Arc::new(WebSocketRoomSubscriber::new(
-        subscriber_room_service,
-        Arc::clone(&state.connection_manager),
-        Arc::clone(&state.game_service),
-        Arc::clone(&state.player_mapping),
-        state.event_bus.clone(),
-        Arc::clone(&state.bot_manager),
-        Arc::clone(&state.stats_service),
-    ));
+    // Room names get reused: drop any game left behind by an earlier room with this one
+    state.game_service.remove_game(&room_model.id).await;
 
-    let room_subscription = RoomSubscription::new(
-        room_model.id.clone(),
-        room_subscriber,
-        state.event_bus.clone(),
-    );
-    // Start background task - we don't need to track the JoinHandle
-    drop(room_subscription.start().await);
-
-    // Set up game event subscription for this room
-    let game_subscriber = Arc::new(GameEventRoomSubscriber::new(
-        Arc::clone(&state.game_service),
-        state.event_bus.clone(),
-    ));
-
-    let game_subscription = RoomSubscription::new(
-        room_model.id.clone(),
-        game_subscriber,
-        state.event_bus.clone(),
-    );
-    // Start background task - we don't need to track the JoinHandle
-    drop(game_subscription.start().await);
-
-    // Set up bot subscription for this room
-    let bot_subscriber = Arc::new(BotRoomSubscriber::new(
-        Arc::clone(&state.bot_manager),
-        Arc::clone(&state.game_service),
-        state.event_bus.clone(),
-    ));
-
-    let bot_subscription = RoomSubscription::new(
-        room_model.id.clone(),
-        bot_subscriber,
-        state.event_bus.clone(),
-    );
-    // Start background task - we don't need to track the JoinHandle
-    drop(bot_subscription.start().await);
-
-    // Set up stats subscription for this room
-    let stats_subscriber = Arc::new(StatsRoomSubscriber::new(
-        Arc::clone(&state.stats_service),
-        Arc::clone(&state.room_service),
-        state.event_bus.clone(),
-    ));
-
-    let stats_subscription = RoomSubscription::new(
-        room_model.id.clone(),
-        stats_subscriber,
-        state.event_bus.clone(),
-    );
-    // Start background task - we don't need to track the JoinHandle
-    drop(stats_subscription.start().await);
-
-    // Set up activity tracking subscription for this room
-    let activity_subscriber = Arc::clone(&state.activity_subscriber);
-    let activity_subscription = RoomSubscription::new(
-        room_model.id.clone(),
-        activity_subscriber,
-        state.event_bus.clone(),
-    );
-    // Start background task - we don't need to track the JoinHandle
-    drop(activity_subscription.start().await);
+    // Start listeners through the same path that restores rooms, so they start only once
+    state.ensure_room_active(&room_model.id).await?;
 
     let room = room_response_from_model(&state, &room_model).await;
 
@@ -257,6 +185,8 @@ pub async fn join_room(
         );
     }
 
+    state.ensure_room_active(&room_id).await?;
+
     // Join the room (business logic) using UUID
     let room_model = service
         .join_room(room_id.clone(), player_uuid.clone())
@@ -301,6 +231,7 @@ pub async fn leave_room(
         .await?
         .ok_or_else(|| AppError::Unauthorized("No player UUID for session".to_string()))?;
 
+    state.ensure_room_active(&room_id).await?;
     let room_before = state.room_service.get_room(&room_id).await?;
     let was_host = room_before
         .as_ref()

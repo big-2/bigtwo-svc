@@ -215,7 +215,8 @@ pub async fn websocket_handler(
         "WebSocket authentication successful"
     );
 
-    // Verify room exists using room service
+    // Verify room exists, bringing it back first if the server restarted
+    app_state.ensure_room_active(&room_id).await?;
     let room_option = app_state.room_service.get_room(&room_id).await?;
     if room_option.is_none() {
         warn!(
@@ -414,6 +415,9 @@ async fn handle_websocket_connection(
             break;
         }
     }
+
+    // After the reconnect state above, so the player sees the next move land on top of it
+    app_state.resume_restored_game(&room_id).await;
 
     // Run the connection until disconnect
     match connection_task.await {

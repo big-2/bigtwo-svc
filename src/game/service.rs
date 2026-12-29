@@ -117,7 +117,7 @@ impl GameService {
 
     fn map_move_error(error: GameError) -> AppError {
         match error {
-            GameError::StorageError(_) => AppError::Internal,
+            GameError::StorageError(_) | GameError::UnreadableState(_) => AppError::Internal,
             other => AppError::BadRequest(other.player_message()),
         }
     }
@@ -125,6 +125,31 @@ impl GameService {
     /// Get the current game state for a room (read-only access)
     pub async fn get_game(&self, room_id: &str) -> Option<Game> {
         self.game_repository.get_game(room_id).await.ok().flatten()
+    }
+
+    /// Load a room's saved game after a restart. A game this version cannot read is
+    /// deleted, which returns the room to its lobby instead of leaving it stuck.
+    pub async fn recover_game(&self, room_id: &str) -> Result<Option<Game>, AppError> {
+        match self.game_repository.get_game(room_id).await {
+            Ok(game) => Ok(game),
+            Err(GameError::UnreadableState(reason)) => {
+                tracing::error!(room_id = %room_id, %reason, "Deleting unreadable saved game");
+                self.remove_game(room_id).await;
+                Ok(None)
+            }
+            Err(e) => Err(AppError::DatabaseError(e.to_string())),
+        }
+    }
+
+    /// Delete saved games whose room no longer exists
+    pub async fn remove_orphaned_games(
+        &self,
+        untouched_for: std::time::Duration,
+    ) -> Result<u64, AppError> {
+        self.game_repository
+            .remove_orphaned_games(untouched_for)
+            .await
+            .map_err(|e| AppError::DatabaseError(e.to_string()))
     }
 
     /// Remove a game from the repository (typically after completion)

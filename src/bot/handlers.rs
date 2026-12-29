@@ -46,6 +46,8 @@ pub async fn add_bot_to_room(
         "Request to add bot to room"
     );
 
+    state.ensure_room_active(&room_id).await?;
+
     // Get the room
     let room = state
         .room_service
@@ -191,6 +193,8 @@ pub async fn remove_bot_from_room(
             bot_uuid
         )));
     }
+
+    state.ensure_room_active(&room_id).await?;
 
     // Get the room
     let room = state

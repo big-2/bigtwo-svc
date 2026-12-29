@@ -10,6 +10,10 @@ pub mod activity_tracker;
 pub mod cleanup_task;
 mod handlers;
 pub mod models;
+pub mod postgres_repository;
 pub mod repository;
+mod runtime;
 pub mod service;
 mod types;
+
+pub use runtime::RoomRuntime;

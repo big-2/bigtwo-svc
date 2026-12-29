@@ -21,12 +21,18 @@ impl RoomService {
     /// Creates a new room with a generated ID
     #[instrument(skip(self))]
     pub async fn create_room(&self, request: RoomCreateRequest) -> Result<RoomModel, AppError> {
-        // Create room model with generated ID
-        let room_model = RoomModel::new(request.host_uuid);
-        debug!(room_id = %room_model.id, "Generated room ID");
-
-        // Store room in repository
-        self.repository.create_room(&room_model).await?;
+        // Room IDs are random names, so retry when one is already taken
+        let mut attempts_left = 5;
+        let room_model = loop {
+            let room_model = RoomModel::new(request.host_uuid.clone());
+            debug!(room_id = %room_model.id, "Generated room ID");
+            attempts_left -= 1;
+            match self.repository.create_room(&room_model).await {
+                Ok(()) => break room_model,
+                Err(AppError::Conflict(_)) if attempts_left > 0 => continue,
+                Err(e) => return Err(e),
+            }
+        };
 
         info!(room_id = %room_model.id, "Room created successfully");
 

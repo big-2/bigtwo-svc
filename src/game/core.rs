@@ -45,6 +45,8 @@ pub enum GameError {
     FirstTurnMustIncludeThreeOfDiamonds,
     #[error("Game storage error: {0}")]
     StorageError(String),
+    #[error("Saved game cannot be read: {0}")]
+    UnreadableState(String),
 }
 
 impl GameError {
@@ -58,7 +60,9 @@ impl GameError {
             GameError::CardNotOwned(_) => "You don't have one of those cards.",
             GameError::HandError(_) => "Those cards don't form a valid hand.",
             GameError::FirstTurnMustIncludeThreeOfDiamonds => "The first play must include the 3♦.",
-            GameError::StorageError(_) => "Your move could not be saved. Please try again.",
+            GameError::StorageError(_) | GameError::UnreadableState(_) => {
+                "Your move could not be saved. Please try again."
+            }
         }
         .to_string()
     }

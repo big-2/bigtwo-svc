@@ -16,7 +16,8 @@ use axum::{
     routing::{get, post},
     Router,
 };
-use room::repository::InMemoryRoomRepository;
+use room::postgres_repository::PostgresRoomRepository;
+use room::repository::{InMemoryRoomRepository, RoomRepository};
 use room::service::RoomService;
 use session::repository::{
     InMemorySessionRepository, PostgresSessionRepository, SessionRepository,
@@ -25,16 +26,16 @@ use session::service::SessionService;
 use shared::AppState;
 use std::sync::Arc;
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
-use tracing::{error, info, warn};
+use tracing::{error, info};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
-use crate::bot::BotManager;
+use crate::bot::{repository::PostgresBotRepository, BotManager};
 use crate::feedback::{
     FeedbackRepository, FeedbackService, InMemoryFeedbackRepository, PostgresFeedbackRepository,
 };
 use crate::stats::{
     service::StatsService, InMemoryGameHistoryRepository, InMemoryStatsRepository,
-    PostgresGameHistoryRepository,
+    PostgresGameHistoryRepository, PostgresStatsRepository, StatsRepository,
 };
 use crate::websockets::InMemoryConnectionManager;
 use crate::{
@@ -78,11 +79,21 @@ async fn main() {
         Ok(database_url) => match sqlx::PgPool::connect(&database_url).await {
             Ok(pool) => {
                 info!("✅ Connected to PostgreSQL successfully");
+                // Refuse to start without the room tables, so a deploy that skipped its
+                // migration fails its health check instead of breaking every room.
+                if let Err(e) = sqlx::query("SELECT FROM active_rooms, active_room_bots LIMIT 0")
+                    .execute(&pool)
+                    .await
+                {
+                    error!(error = %e, "Room tables unavailable. Run `sqlx migrate run`");
+                    std::process::exit(1);
+                }
                 Some(pool)
             }
             Err(e) => {
-                warn!("❌ Failed to connect to PostgreSQL: {}", e);
-                None
+                // Falling back to memory here would hide every saved room and session
+                error!("❌ Failed to connect to PostgreSQL: {}", e);
+                std::process::exit(1);
             }
         },
         Err(e) => {
@@ -107,7 +118,14 @@ async fn main() {
         session_repository.clone(),
         player_mapping.clone(),
     ));
-    let room_repository = Arc::new(InMemoryRoomRepository::new());
+    let room_repository: Arc<dyn RoomRepository + Send + Sync> = if let Some(pool) = &postgres_pool
+    {
+        info!("Using PostgreSQL room storage (persistent across restarts)");
+        Arc::new(PostgresRoomRepository::new(pool.clone()))
+    } else {
+        info!("🔄 Falling back to in-memory room storage");
+        Arc::new(InMemoryRoomRepository::new())
+    };
     let event_bus = EventBus::new();
     let connection_manager = Arc::new(InMemoryConnectionManager::new());
     let game_service = if let Some(pool) = &postgres_pool {
@@ -120,11 +138,21 @@ async fn main() {
         info!("🔄 Falling back to in-memory active game storage");
         Arc::new(GameService::new(player_mapping.clone()))
     };
-    let bot_manager = Arc::new(BotManager::new());
+    let bot_manager = Arc::new(match &postgres_pool {
+        Some(pool) => {
+            BotManager::with_repository(Arc::new(PostgresBotRepository::new(pool.clone())))
+        }
+        None => BotManager::new(),
+    });
 
-    // Stats system: in-memory tracking of per-room game statistics
-    info!("📊 Stats tracking enabled (in-memory)");
-    let stats_repository = Arc::new(InMemoryStatsRepository::new());
+    // Stats system: per-room scoreboard
+    let stats_repository: Arc<dyn StatsRepository> = if let Some(pool) = &postgres_pool {
+        info!("📊 Room scoreboard enabled (from PostgreSQL game history)");
+        Arc::new(PostgresStatsRepository::new(pool.clone()))
+    } else {
+        info!("📊 Room scoreboard enabled (in-memory)");
+        Arc::new(InMemoryStatsRepository::new())
+    };
     let mut stats_service_builder =
         StatsService::builder(stats_repository.clone()).with_bot_manager(bot_manager.clone());
     if let Some(pool) = &postgres_pool {

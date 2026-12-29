@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::sync::RwLock;
@@ -36,6 +37,11 @@ pub trait GameStateRepository: Send + Sync {
         player_uuid: &str,
         cards: &[Card],
     ) -> Result<Option<GameMoveUpdate>, GameError>;
+
+    /// Delete stored games whose room no longer exists. Returns how many were deleted.
+    async fn remove_orphaned_games(&self, _untouched_for: Duration) -> Result<u64, GameError> {
+        Ok(0)
+    }
 }
 
 pub struct GameRepository {
@@ -126,7 +132,7 @@ impl PostgresGameRepository {
     }
 
     fn deserialize_game(game_json: String) -> Result<Game, GameError> {
-        serde_json::from_str(&game_json).map_err(|e| GameError::StorageError(e.to_string()))
+        serde_json::from_str(&game_json).map_err(|e| GameError::UnreadableState(e.to_string()))
     }
 }
 
@@ -256,5 +262,22 @@ impl GameStateRepository for PostgresGameRepository {
             player_won,
             winning_hand,
         }))
+    }
+
+    async fn remove_orphaned_games(&self, untouched_for: Duration) -> Result<u64, GameError> {
+        let result = sqlx::query(
+            r#"
+            DELETE FROM active_games AS game
+            WHERE game.updated_at < NOW() - make_interval(secs => $1)
+              AND NOT EXISTS (
+                  SELECT 1 FROM active_rooms AS room WHERE room.room_id = game.room_id
+              )
+            "#,
+        )
+        .bind(untouched_for.as_secs_f64())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| GameError::StorageError(e.to_string()))?;
+        Ok(result.rows_affected())
     }
 }

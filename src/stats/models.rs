@@ -188,6 +188,29 @@ pub struct RoomStats {
     pub player_stats: HashMap<String, PlayerStats>,
 }
 
+impl RoomStats {
+    /// Add one player's result from a completed game. Call in game order: streaks depend on it.
+    pub fn add_player_result(&mut self, uuid: &str, won: bool, cards_remaining: u32, score: i32) {
+        let stats = self
+            .player_stats
+            .entry(uuid.to_string())
+            .or_insert_with(|| PlayerStats {
+                uuid: uuid.to_string(),
+                ..PlayerStats::default()
+            });
+        stats.games_played += 1;
+        stats.cards_remaining = stats.cards_remaining.saturating_add(cards_remaining);
+        stats.total_score += score;
+        if won {
+            stats.wins += 1;
+            stats.current_win_streak += 1;
+            stats.best_win_streak = stats.best_win_streak.max(stats.current_win_streak);
+        } else {
+            stats.current_win_streak = 0;
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PlayerStats {
     pub uuid: String,
