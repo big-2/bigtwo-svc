@@ -10,10 +10,12 @@ use crate::game::{Card, Game};
 use super::{basic_strategy::BasicBotStrategy, types::BotStrategy};
 
 const DEFAULT_AI_BOT_PREDICT_PATH: &str = "/api/v1/predict";
+const AI_BOT_REVIEW_PATH: &str = "/api/v1/review";
 const DEFAULT_AI_BOT_TIMEOUT_MS: u64 = 1200;
 
+/// A turn as the player to move sees it: their own hand and public information only.
 #[derive(Debug, Serialize)]
-struct PredictRequest {
+pub(crate) struct PredictRequest {
     api_version: &'static str,
     request_id: String,
     bot_id: String,
@@ -78,6 +80,29 @@ impl AiBotStrategy {
 
     fn allow_pass(game: &Game) -> bool {
         game.consecutive_passes() < 3 && !game.played_hands().is_empty()
+    }
+
+    fn legal_actions(legal_moves: &[Vec<Card>], allow_pass: bool) -> Vec<Vec<String>> {
+        let mut legal_actions: Vec<Vec<String>> = legal_moves
+            .iter()
+            .map(|cards| cards.iter().map(|card| card.to_string()).collect())
+            .collect();
+        if allow_pass {
+            legal_actions.push(Vec::new());
+        }
+        legal_actions
+    }
+
+    /// The request a bot would send if it were `player_uuid`, whose turn it is.
+    pub(crate) fn request_for_turn(
+        &self,
+        game: &Game,
+        player_uuid: &str,
+    ) -> Option<PredictRequest> {
+        let legal_moves = BasicBotStrategy::find_legal_moves_for_bot_turn(game, player_uuid);
+        let allow_pass = Self::allow_pass(game);
+        let legal_actions = Self::legal_actions(&legal_moves, allow_pass);
+        self.build_request(game, player_uuid, legal_actions, allow_pass)
     }
 
     fn build_request(
@@ -223,14 +248,7 @@ impl BotStrategy for AiBotStrategy {
 
         let legal_moves = BasicBotStrategy::find_legal_moves_for_bot_turn(game, bot_uuid);
         let allow_pass = Self::allow_pass(game);
-        let mut legal_actions: Vec<Vec<String>> = legal_moves
-            .iter()
-            .map(|cards| cards.iter().map(|card| card.to_string()).collect())
-            .collect();
-
-        if allow_pass {
-            legal_actions.push(Vec::new());
-        }
+        let legal_actions = Self::legal_actions(&legal_moves, allow_pass);
 
         let legal_move_keys: HashSet<String> = legal_moves
             .iter()
@@ -306,6 +324,13 @@ fn build_predict_url_from_env() -> Option<String> {
     build_predict_url(
         std::env::var("AI_BOT_SERVICE_URL").ok().as_deref(),
         std::env::var("AI_BOT_SERVICE_PREDICT_PATH").ok().as_deref(),
+    )
+}
+
+pub(crate) fn build_review_url_from_env() -> Option<String> {
+    build_predict_url(
+        std::env::var("AI_BOT_SERVICE_URL").ok().as_deref(),
+        Some(AI_BOT_REVIEW_PATH),
     )
 }
 

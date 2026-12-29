@@ -3,6 +3,7 @@ mod event;
 mod feedback;
 mod game;
 mod player;
+mod review;
 mod room;
 mod session;
 mod shared;
@@ -268,6 +269,13 @@ async fn main() {
         .route(
             "/games/:game_id",
             get(player::get_completed_game).layer(middleware::from_fn_with_state(
+                app_state.clone(),
+                session::jwt_auth,
+            )),
+        )
+        .route(
+            "/games/:game_id/review",
+            get(review::get_game_review).layer(middleware::from_fn_with_state(
                 app_state.clone(),
                 session::jwt_auth,
             )),

@@ -549,6 +549,9 @@ impl GameHistoryRepository for PostgresGameHistoryRepository {
         }
 
         for player in &game_result.players {
+            let starting_hand = serde_json::to_value(&player.starting_hand)
+                .map_err(|e| StatsError::Repository(e.to_string()))?;
+
             sqlx::query(
                 r#"
                 INSERT INTO completed_game_players (
@@ -565,8 +568,9 @@ impl GameHistoryRepository for PostgresGameHistoryRepository {
                     cards_played,
                     started_first,
                     had_bots,
-                    completed_at
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+                    completed_at,
+                    starting_hand
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
                 "#,
             )
             .bind(&game_result.game_id)
@@ -583,6 +587,7 @@ impl GameHistoryRepository for PostgresGameHistoryRepository {
             .bind(player.started_first)
             .bind(game_result.had_bots)
             .bind(game_result.completed_at)
+            .bind(starting_hand)
             .execute(&mut *tx)
             .await
             .map_err(|e| StatsError::Repository(e.to_string()))?;
@@ -902,7 +907,8 @@ impl GameHistoryRepository for PostgresGameHistoryRepository {
                 passes,
                 plays,
                 cards_played,
-                started_first
+                started_first,
+                starting_hand
             FROM completed_game_players
             WHERE game_id = $1
             ORDER BY player_uuid ASC
@@ -959,6 +965,9 @@ impl GameHistoryRepository for PostgresGameHistoryRepository {
                     plays: row.get::<i64, _>("plays") as u32,
                     cards_played: row.get::<i64, _>("cards_played") as u32,
                     started_first: row.get("started_first"),
+                    starting_hand: row
+                        .get::<Option<serde_json::Value>, _>("starting_hand")
+                        .and_then(|hand| serde_json::from_value(hand).ok()),
                 })
                 .collect(),
             moves: move_rows
@@ -1012,6 +1021,7 @@ fn build_game_detail_response(game: &GameResult) -> CompletedGameDetailResponse 
                 plays: player.plays,
                 cards_played: player.cards_played,
                 started_first: player.started_first,
+                starting_hand: Some(player.starting_hand.clone()),
             })
             .collect(),
         moves: game
@@ -1244,6 +1254,7 @@ mod tests {
                         plays: 0,
                         cards_played: 0,
                         started_first: false,
+                        starting_hand: vec![],
                     },
                 )
                 .collect(),
@@ -1539,6 +1550,7 @@ mod tests {
                     plays: 0,
                     cards_played: 0,
                     started_first: true,
+                    starting_hand: vec![],
                 },
                 PlayerGameResult {
                     uuid: "player-2".to_string(),
@@ -1552,6 +1564,7 @@ mod tests {
                     plays: 0,
                     cards_played: 0,
                     started_first: false,
+                    starting_hand: vec![],
                 },
             ],
             moves: vec![crate::stats::GameMoveResult {

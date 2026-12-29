@@ -61,6 +61,7 @@ Configuration behavior:
 - With PostgreSQL, rooms, bots, active games, and room scoreboards survive restarts. `AppState::ensure_room_active` (`src/room/runtime.rs`) restores a room on first use; call it before acting on a room from any new entry point
 - External AI inference is optional. If `AI_BOT_SERVICE_URL` is unset, AI difficulty bots log a warning and fall back to `BasicBotStrategy`.
 - When configuring external AI inference, `AI_BOT_SERVICE_PREDICT_PATH` defaults to `/api/v1/predict` and `AI_BOT_HTTP_TIMEOUT_MS` defaults to `1200`.
+- `GET /games/:game_id/review` (`src/review`) replays a finished game and sends the player's turns to the bot service at `/api/v1/review`. It needs `AI_BOT_SERVICE_URL` and the starting hands from migration 011; without the service it returns 503, for older games 409. Never expose `starting_hand` to clients: it shows opponents' cards.
 
 ## Directory Structure
 
