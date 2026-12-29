@@ -106,6 +106,11 @@ pub struct GameStartedPayload {
     pub player_list: Vec<String>,
     pub card_counts: std::collections::HashMap<String, usize>, // UUID -> card count
     pub last_plays_by_player: std::collections::HashMap<String, Vec<String>>, // UUID -> last played cards
+    /// The play to beat and who made it. Only set when rejoining a game in progress.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_played_cards: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_played_by: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -222,11 +227,20 @@ impl WebSocketMessage {
             player_list,
             card_counts,
             last_plays_by_player,
+            last_played_cards: None,
+            last_played_by: None,
         };
         Self::new(
             MessageType::GameStarted,
             serde_json::to_value(payload).unwrap(),
         )
+    }
+
+    /// Add the play to beat to a GAME_STARTED message, for a player rejoining mid-game
+    pub fn with_last_play(mut self, player: &str, cards: &[String]) -> Self {
+        self.payload["last_played_by"] = serde_json::json!(player);
+        self.payload["last_played_cards"] = serde_json::json!(cards);
+        self
     }
 
     /// Create a MOVE_PLAYED message
