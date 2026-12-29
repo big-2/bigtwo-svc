@@ -211,6 +211,7 @@ impl StatsService {
                     plays: 0,
                     cards_played: 0,
                     started_first: false,
+                    starting_hand: vec![],
                 })
                 .collect();
 
@@ -337,6 +338,11 @@ impl StatsService {
                     plays,
                     cards_played,
                     started_first: index == 0,
+                    starting_hand: game
+                        .starting_hands()
+                        .get(&player.uuid)
+                        .cloned()
+                        .unwrap_or_default(),
                 }
             })
             .collect()

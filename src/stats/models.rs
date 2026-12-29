@@ -35,6 +35,7 @@ pub struct PlayerGameResult {
     pub plays: u32,
     pub cards_played: u32,
     pub started_first: bool,
+    pub starting_hand: Vec<Card>,
 }
 
 #[derive(Debug, Clone)]
@@ -169,6 +170,10 @@ pub struct CompletedGameDetailPlayer {
     pub plays: u32,
     pub cards_played: u32,
     pub started_first: bool,
+    /// Used to replay the game for a review. Never sent to clients: it shows opponents' cards.
+    /// `None` for games completed before starting hands were stored.
+    #[serde(skip)]
+    pub starting_hand: Option<Vec<Card>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -6,6 +6,7 @@ pub mod event;
 pub mod feedback;
 pub mod game;
 pub mod player;
+pub mod review;
 pub mod room;
 pub mod session;
 pub mod shared;
