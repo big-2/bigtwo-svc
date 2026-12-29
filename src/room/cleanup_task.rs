@@ -59,6 +59,16 @@ pub async fn start_cleanup_task(
 
         info!("Running room cleanup task");
 
+        // Games can outlive their room if the server stops between deleting the two
+        match game_service
+            .remove_orphaned_games(config.inactivity_threshold)
+            .await
+        {
+            Ok(0) => {}
+            Ok(count) => info!(count, "Deleted saved games without a room"),
+            Err(e) => error!(error = %e, "Orphaned game cleanup failed"),
+        }
+
         match cleanup_inactive_rooms(
             &room_repository,
             &game_service,
@@ -116,7 +126,7 @@ async fn cleanup_inactive_rooms(
     let mut deleted_count = 0;
 
     for room_id in inactive_room_ids {
-        match delete_room(
+        match delete_inactive_room(
             room_repository,
             game_service,
             event_bus,
@@ -124,13 +134,15 @@ async fn cleanup_inactive_rooms(
             player_mapping,
             stats_service,
             &room_id,
+            inactivity_threshold,
         )
         .await
         {
-            Ok(()) => {
+            Ok(true) => {
                 deleted_count += 1;
                 info!(room_id = %room_id, "Deleted inactive room");
             }
+            Ok(false) => info!(room_id = %room_id, "Room no longer inactive, keeping it"),
             Err(e) => {
                 warn!(
                     room_id = %room_id,
@@ -144,8 +156,10 @@ async fn cleanup_inactive_rooms(
     Ok(deleted_count)
 }
 
-/// Deletes a room and cleans up associated resources
-async fn delete_room(
+/// Deletes a room if it is still inactive, and cleans up associated resources.
+/// Returns whether it was deleted.
+#[allow(clippy::too_many_arguments)]
+async fn delete_inactive_room(
     room_repository: &Arc<dyn RoomRepository + Send + Sync>,
     game_service: &Arc<GameService>,
     event_bus: &Arc<EventBus>,
@@ -153,7 +167,15 @@ async fn delete_room(
     player_mapping: &Arc<dyn PlayerMappingService>,
     stats_service: &Arc<StatsService>,
     room_id: &str,
-) -> Result<(), crate::shared::AppError> {
+    inactivity_threshold: Duration,
+) -> Result<bool, crate::shared::AppError> {
+    if !room_repository
+        .delete_room_if_inactive(room_id, inactivity_threshold)
+        .await?
+    {
+        return Ok(false);
+    }
+
     let bots_in_room = bot_manager.get_bots_in_room(room_id).await;
 
     // Remove game state if exists
@@ -171,12 +193,9 @@ async fn delete_room(
         let _ = player_mapping.remove_player(&bot.uuid).await;
     }
 
-    // Delete the room from repository
-    room_repository.delete_room(room_id).await?;
-
     event_bus.remove_room(room_id).await;
 
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -343,7 +362,7 @@ mod tests {
         let stats_service = test_stats_service();
 
         // Try to delete a room that doesn't exist
-        let result = delete_room(
+        let result = delete_inactive_room(
             &repo,
             &game_service,
             &event_bus,
@@ -351,9 +370,10 @@ mod tests {
             &(player_mapping as Arc<dyn PlayerMappingService>),
             &stats_service,
             "nonexistent-room",
+            Duration::ZERO,
         )
         .await;
 
-        assert!(result.is_err());
+        assert!(!result.unwrap());
     }
 }

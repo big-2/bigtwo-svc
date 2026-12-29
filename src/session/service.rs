@@ -285,6 +285,9 @@ impl SessionService {
                     .player_mapping
                     .register_player(player_id.to_string(), session.username.clone())
                     .await;
+                if let Some(avatar) = session.avatar {
+                    self.player_mapping.set_avatar(player_id, avatar).await;
+                }
                 Some(session.username)
             }
             Ok(None) => None,

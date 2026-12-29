@@ -73,31 +73,13 @@ impl StatsRepository for InMemoryStatsRepository {
             });
 
         room_stats.games_played += 1;
-
-        for player_result in &game_result.players {
-            let player_stats = room_stats
-                .player_stats
-                .entry(player_result.uuid.clone())
-                .or_insert_with(|| super::PlayerStats {
-                    uuid: player_result.uuid.clone(),
-                    ..super::PlayerStats::default()
-                });
-
-            player_stats.games_played += 1;
-            player_stats.cards_remaining = player_stats
-                .cards_remaining
-                .saturating_add(player_result.cards_remaining as u32);
-            player_stats.total_score += player_result.final_score;
-
-            if player_result.uuid == game_result.winner_uuid {
-                player_stats.wins += 1;
-                player_stats.current_win_streak += 1;
-                player_stats.best_win_streak = player_stats
-                    .best_win_streak
-                    .max(player_stats.current_win_streak);
-            } else {
-                player_stats.current_win_streak = 0;
-            }
+        for player in &game_result.players {
+            room_stats.add_player_result(
+                &player.uuid,
+                player.uuid == game_result.winner_uuid,
+                player.cards_remaining as u32,
+                player.final_score,
+            );
         }
 
         Ok(room_stats.clone())
@@ -111,6 +93,82 @@ impl StatsRepository for InMemoryStatsRepository {
     async fn reset_room_stats(&self, room_id: &str) -> Result<(), StatsError> {
         let mut rooms = self.rooms.write().await;
         rooms.remove(room_id);
+        Ok(())
+    }
+}
+
+/// Room scoreboard computed from completed game history.
+///
+/// History is already durable and records each game once, so the scoreboard
+/// survives restarts without a second copy that could drift from it.
+pub struct PostgresStatsRepository {
+    pool: PgPool,
+}
+
+impl PostgresStatsRepository {
+    #[allow(dead_code)] // Used by the binary target when PostgreSQL is configured.
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+#[async_trait]
+impl StatsRepository for PostgresStatsRepository {
+    /// The game is already in history by now, so this only reads the new totals.
+    async fn record_game(&self, game_result: GameResult) -> Result<RoomStats, StatsError> {
+        let stats = self.get_room_stats(&game_result.room_id).await?;
+        Ok(stats.unwrap_or_else(|| RoomStats {
+            room_id: game_result.room_id,
+            ..RoomStats::default()
+        }))
+    }
+
+    async fn get_room_stats(&self, room_id: &str) -> Result<Option<RoomStats>, StatsError> {
+        // Room names get reused, so count only games started since this room was created.
+        let rows = sqlx::query(
+            r#"
+            SELECT game.game_id, player.player_uuid, player.won,
+                   player.cards_remaining, player.final_score
+            FROM active_rooms AS room
+            JOIN completed_games AS game
+              ON game.room_id = room.room_id AND game.started_at >= room.created_at
+            JOIN completed_game_players AS player ON player.game_id = game.game_id
+            WHERE room.room_id = $1
+            ORDER BY game.completed_at, game.game_id
+            "#,
+        )
+        .bind(room_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| StatsError::Repository(e.to_string()))?;
+
+        if rows.is_empty() {
+            return Ok(None);
+        }
+
+        let mut stats = RoomStats {
+            room_id: room_id.to_string(),
+            ..RoomStats::default()
+        };
+        let mut last_game_id = String::new();
+        for row in rows {
+            let game_id: String = row.get("game_id");
+            if game_id != last_game_id {
+                stats.games_played += 1;
+                last_game_id = game_id;
+            }
+            stats.add_player_result(
+                row.get("player_uuid"),
+                row.get("won"),
+                row.get::<i16, _>("cards_remaining") as u32,
+                row.get("final_score"),
+            );
+        }
+        Ok(Some(stats))
+    }
+
+    /// Nothing to clear: a deleted room no longer matches any history.
+    async fn reset_room_stats(&self, _room_id: &str) -> Result<(), StatsError> {
         Ok(())
     }
 }

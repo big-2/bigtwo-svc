@@ -68,6 +68,19 @@ impl EventBus {
         }
     }
 
+    /// Whether a room has listeners in this process
+    pub async fn has_room(&self, room_id: &str) -> bool {
+        self.room_channels.read().await.contains_key(room_id)
+    }
+
+    #[cfg(test)]
+    pub async fn listener_count(&self, room_id: &str) -> usize {
+        let room_channels = self.room_channels.read().await;
+        room_channels
+            .get(room_id)
+            .map_or(0, |sender| sender.receiver_count())
+    }
+
     /// Remove the event channel for a room and close all room receivers.
     pub async fn remove_room(&self, room_id: &str) {
         let mut room_channels = self.room_channels.write().await;

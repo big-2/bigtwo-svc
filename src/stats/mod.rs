@@ -11,7 +11,7 @@ pub use models::*;
 #[allow(unused_imports)] // Public re-exports for handlers and future consumers
 pub use repository::{
     GameHistoryRepository, InMemoryGameHistoryRepository, InMemoryStatsRepository,
-    PostgresGameHistoryRepository, StatsRepository,
+    PostgresGameHistoryRepository, PostgresStatsRepository, StatsRepository,
 };
 #[allow(unused_imports)] // Used by integration tests
 pub use service::{StatsRoomSubscriber, StatsService};

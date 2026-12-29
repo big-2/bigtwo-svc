@@ -12,6 +12,7 @@ use crate::event::RoomEventHandler;
 use crate::feedback::{FeedbackRepository, FeedbackService, InMemoryFeedbackRepository};
 use crate::room::repository::RoomRepository;
 use crate::room::service::RoomService;
+use crate::room::RoomRuntime;
 use crate::session::repository::SessionRepository;
 use crate::session::service::SessionService;
 use crate::stats::{
@@ -33,6 +34,7 @@ pub struct AppState {
     pub stats_service: Arc<StatsService>,
     pub feedback_service: Arc<FeedbackService>,
     pub activity_subscriber: Arc<dyn RoomEventHandler>,
+    pub room_runtime: Arc<RoomRuntime>,
 }
 
 impl AppState {
@@ -62,6 +64,7 @@ impl AppState {
             stats_service,
             feedback_service,
             activity_subscriber,
+            room_runtime: Arc::default(),
         }
     }
 
@@ -257,6 +260,7 @@ impl AppStateBuilder {
             stats_service,
             feedback_service,
             activity_subscriber,
+            room_runtime: Arc::default(),
         })
     }
 
@@ -342,6 +346,7 @@ impl AppStateBuilder {
             stats_service,
             feedback_service,
             activity_subscriber,
+            room_runtime: Arc::default(),
         }
     }
 }
@@ -532,8 +537,12 @@ pub mod test_utils {
             Ok(Vec::new())
         }
 
-        async fn delete_room(&self, _room_id: &str) -> Result<(), AppError> {
-            Ok(())
+        async fn delete_room_if_inactive(
+            &self,
+            _room_id: &str,
+            _inactive_duration: std::time::Duration,
+        ) -> Result<bool, AppError> {
+            Ok(false)
         }
     }
 
@@ -642,6 +651,7 @@ pub mod test_utils {
                 stats_service,
                 feedback_service,
                 activity_subscriber,
+                room_runtime: Arc::default(),
             }
         }
     }

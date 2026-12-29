@@ -87,8 +87,13 @@ pub trait RoomRepository {
         inactive_duration: std::time::Duration,
     ) -> Result<Vec<String>, AppError>;
 
-    /// Delete a room by ID
-    async fn delete_room(&self, room_id: &str) -> Result<(), AppError>;
+    /// Delete a room only if it is still inactive, so one that just woke up survives.
+    /// Returns whether it was deleted.
+    async fn delete_room_if_inactive(
+        &self,
+        room_id: &str,
+        inactive_duration: std::time::Duration,
+    ) -> Result<bool, AppError>;
 }
 
 /// In-memory implementation of RoomRepository for development and testing
@@ -118,7 +123,7 @@ impl RoomRepository for InMemoryRoomRepository {
         let mut rooms = self.rooms.lock().unwrap();
         if rooms.contains_key(&room.id) {
             warn!(room_id = %room.id, "Room already exists in memory");
-            return Err(AppError::DatabaseError("Room already exists".to_string()));
+            return Err(AppError::Conflict("Room already exists".to_string()));
         }
         rooms.insert(room.id.clone(), room.clone());
 
@@ -246,53 +251,10 @@ impl RoomRepository for InMemoryRoomRepository {
             return Ok(LeaveRoomResult::PlayerNotInRoom);
         }
 
-        // Remove player from the room (both username and UUID)
-        room.remove_player(player_uuid);
-
-        // If room is now empty, delete it
-        if room.player_uuids.is_empty() {
-            info!(room_id = %room_id, "Room is now empty, deleting");
+        if !room.remove_player_and_reassign_host(player_uuid) {
+            info!(room_id = %room_id, "No humans remain in room, deleting");
             rooms.remove(room_id);
             return Ok(LeaveRoomResult::RoomDeleted);
-        }
-
-        // If only bots remain, delete the room
-        let only_bots_remain = room
-            .player_uuids
-            .iter()
-            .all(|uuid| crate::bot::types::BotPlayer::is_bot_uuid(uuid));
-
-        if only_bots_remain {
-            info!(room_id = %room_id, "Only bots remain in room, deleting");
-            rooms.remove(room_id);
-            return Ok(LeaveRoomResult::RoomDeleted);
-        }
-
-        // If the leaving player was the host, assign new host to first remaining human player
-        if room.host_uuid.is_some() && room.host_uuid.as_ref().unwrap() == player_uuid {
-            // Find first non-bot player
-            let new_host = room
-                .player_uuids
-                .iter()
-                .find(|uuid| !crate::bot::types::BotPlayer::is_bot_uuid(uuid))
-                .cloned();
-
-            if let Some(new_host) = new_host {
-                info!(
-                    room_id = %room_id,
-                    old_host = %player_uuid,
-                    new_host = %new_host,
-                    "Host left, assigning new human host"
-                );
-                room.host_uuid = Some(new_host);
-            } else {
-                // No human players left, only bots - this shouldn't happen due to earlier check
-                warn!(
-                    room_id = %room_id,
-                    "No human players available to become host"
-                );
-                room.host_uuid = None;
-            }
         }
 
         // Clone the updated room data to return
@@ -474,18 +436,22 @@ impl RoomRepository for InMemoryRoomRepository {
     }
 
     #[instrument(skip(self))]
-    async fn delete_room(&self, room_id: &str) -> Result<(), AppError> {
-        debug!(room_id = %room_id, "Deleting room");
-
+    async fn delete_room_if_inactive(
+        &self,
+        room_id: &str,
+        inactive_duration: std::time::Duration,
+    ) -> Result<bool, AppError> {
+        let threshold = chrono::Utc::now()
+            - chrono::Duration::from_std(inactive_duration)
+                .map_err(|e| AppError::DatabaseError(format!("Invalid duration: {}", e)))?;
         let mut rooms = self.rooms.lock().unwrap();
-
-        if rooms.remove(room_id).is_some() {
-            debug!(room_id = %room_id, "Room deleted successfully");
-            Ok(())
-        } else {
-            warn!(room_id = %room_id, "Room not found when attempting to delete");
-            Err(AppError::NotFound("Room not found".to_string()))
+        let is_inactive = rooms
+            .get(room_id)
+            .is_some_and(|room| room.last_activity_at < threshold);
+        if is_inactive {
+            rooms.remove(room_id);
         }
+        Ok(is_inactive)
     }
 }
 
@@ -545,7 +511,7 @@ mod tests {
         // Try to create the same room again
         let result = repo.create_room(&room).await;
         assert!(result.is_err());
-        assert!(matches!(result.unwrap_err(), AppError::DatabaseError(_)));
+        assert!(matches!(result.unwrap_err(), AppError::Conflict(_)));
     }
 
     #[tokio::test]
