@@ -280,6 +280,13 @@ async fn main() {
                 session::jwt_auth,
             )),
         )
+        .route(
+            "/games/:game_id/review/:sequence",
+            get(review::get_turn_review).layer(middleware::from_fn_with_state(
+                app_state.clone(),
+                session::jwt_auth,
+            )),
+        )
         .route("/session", post(session::create_session))
         .route(
             "/session/validate",

@@ -10,7 +10,6 @@ use crate::game::{Card, Game};
 use super::{basic_strategy::BasicBotStrategy, types::BotStrategy};
 
 const DEFAULT_AI_BOT_PREDICT_PATH: &str = "/api/v1/predict";
-const AI_BOT_REVIEW_PATH: &str = "/api/v1/review";
 const DEFAULT_AI_BOT_TIMEOUT_MS: u64 = 1200;
 
 /// A turn as the player to move sees it: their own hand and public information only.
@@ -327,10 +326,10 @@ fn build_predict_url_from_env() -> Option<String> {
     )
 }
 
-pub(crate) fn build_review_url_from_env() -> Option<String> {
+pub(crate) fn build_bot_service_url_from_env(path: &str) -> Option<String> {
     build_predict_url(
         std::env::var("AI_BOT_SERVICE_URL").ok().as_deref(),
-        Some(AI_BOT_REVIEW_PATH),
+        Some(path),
     )
 }
 

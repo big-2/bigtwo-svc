@@ -1,7 +1,7 @@
-//! Post-game review: replays a finished game and asks the bot service which of the
-//! player's moves cost them most.
+//! Post-game review: replays a finished game and asks the bot service what the Expert
+//! would have done on each of the player's turns.
 
 mod handlers;
 mod replay;
 
-pub use handlers::get_game_review;
+pub use handlers::{get_game_review, get_turn_review};

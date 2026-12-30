@@ -12,8 +12,26 @@ use crate::{
 pub struct ReviewPosition {
     sequence: u32,
     move_made: Vec<String>, // empty for a pass
+    /// What the player could not see, in turn order after them. Only for playing a line on
+    /// with the real cards, never for judging the move.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    opponent_hands: Option<Vec<Vec<String>>>,
     #[serde(flatten)]
     seen: PredictRequest,
+}
+
+impl ReviewPosition {
+    pub fn sequence(&self) -> u32 {
+        self.sequence
+    }
+
+    /// The turn exactly as the player saw it.
+    pub fn without_hidden_cards(self) -> Self {
+        Self {
+            opponent_hands: None,
+            ..self
+        }
+    }
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -24,23 +42,36 @@ pub enum ReplayError {
     Inconsistent(String),
 }
 
-/// Replays a finished game and returns every turn `player_uuid` took, as they saw it.
+/// Everyone at the table in turn order, starting with `player_uuid`.
+pub fn seats_from(detail: &CompletedGameDetailResponse, player_uuid: &str) -> Vec<String> {
+    // Everyone acts once before anyone acts twice, so the opening moves give the seating order.
+    let mut seats: Vec<String> = detail
+        .moves
+        .iter()
+        .take(detail.players.len())
+        .map(|mv| mv.player_uuid.clone())
+        .collect();
+    let first = seats.iter().position(|uuid| uuid == player_uuid);
+    seats.rotate_left(first.unwrap_or(0));
+    seats
+}
+
+/// Replays a finished game and returns every turn `player_uuid` took.
 pub fn player_turns(
     detail: &CompletedGameDetailResponse,
     player_uuid: &str,
 ) -> Result<Vec<ReviewPosition>, ReplayError> {
-    let seat_count = detail.players.len();
-    let mut seats = Vec::with_capacity(seat_count);
-    // Everyone acts once before anyone acts twice, so the opening moves give the seating order.
-    for mv in detail.moves.iter().take(seat_count) {
+    let order = seats_from(detail, player_uuid);
+    let mut seats = Vec::with_capacity(order.len());
+    for uuid in &order {
         let hand = detail
             .players
             .iter()
-            .find(|player| player.player_uuid == mv.player_uuid)
+            .find(|player| player.player_uuid == *uuid)
             .and_then(|player| player.starting_hand.clone())
             .filter(|hand| !hand.is_empty())
             .ok_or(ReplayError::MissingHands)?;
-        seats.push((mv.player_uuid.clone(), mv.player_uuid.clone(), hand));
+        seats.push((uuid.clone(), uuid.clone(), hand));
     }
 
     let inconsistent = |e: &dyn std::fmt::Display| ReplayError::Inconsistent(e.to_string());
@@ -54,9 +85,20 @@ pub fn player_turns(
             let seen = bot
                 .request_for_turn(&game, player_uuid)
                 .ok_or_else(|| inconsistent(&"not a four-player turn"))?;
+            // It is the player's turn, so everyone after them in turn order is an opponent.
+            let opponent_hands = game
+                .players()
+                .iter()
+                .cycle()
+                .skip_while(|player| player.uuid != player_uuid)
+                .skip(1)
+                .take(game.players().len() - 1)
+                .map(|player| player.cards.iter().map(|card| card.to_string()).collect())
+                .collect();
             turns.push(ReviewPosition {
                 sequence: mv.sequence,
                 move_made: mv.cards.iter().map(|card| card.to_string()).collect(),
+                opponent_hands: Some(opponent_hands),
                 seen,
             });
         }
@@ -136,6 +178,10 @@ mod tests {
             serde_json::json!([2, 2, 3, 3])
         );
         assert_eq!(turns[0]["current_player_index"], 2);
+        assert_eq!(
+            turns[0]["opponent_hands"],
+            serde_json::json!([["6D", "JC", "QH"], ["9C", "KS"], ["TC", "AH"]])
+        );
         assert_eq!(turns[0]["allow_pass"], true);
 
         assert_eq!(turns[1]["sequence"], 7);
@@ -144,8 +190,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn never_sends_opponents_hidden_cards() {
-        let turns = player_turns(&finished_game().await, "amy").unwrap();
+    async fn turns_to_judge_hold_no_hidden_cards() {
+        let turns: Vec<_> = player_turns(&finished_game().await, "amy")
+            .unwrap()
+            .into_iter()
+            .map(ReviewPosition::without_hidden_cards)
+            .collect();
         let sent = serde_json::to_string(&turns).unwrap();
         for hidden in ["9C", "KS", "TC", "AH", "6D", "JC", "QH"] {
             assert!(
@@ -153,6 +203,13 @@ mod tests {
                 "{hidden} was sent to the bot service"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn seats_start_with_the_player() {
+        let detail = finished_game().await;
+        assert_eq!(seats_from(&detail, "amy"), ["amy", "dan", "zoe", "bob"]);
+        assert_eq!(seats_from(&detail, "zoe"), ["zoe", "bob", "amy", "dan"]);
     }
 
     #[tokio::test]
