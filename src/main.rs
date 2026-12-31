@@ -355,6 +355,7 @@ async fn main() {
         )
         .route("/ws/:room_id", get(websockets::websocket_handler))
         .merge(feedback::routes(app_state.clone()))
+        .merge(player::routes(app_state.clone()))
         .layer(cors)
         .layer(TraceLayer::new_for_http())
         .with_state(app_state);
