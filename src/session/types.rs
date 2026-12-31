@@ -22,6 +22,12 @@ pub struct SetAvatarRequest {
     pub avatar: String,
 }
 
+/// Request payload for joining the player who was given a code
+#[derive(Deserialize)]
+pub struct LinkRequest {
+    pub code: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
