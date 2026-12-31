@@ -267,6 +267,13 @@ async fn main() {
             )),
         )
         .route(
+            "/player/me/tendencies",
+            get(review::get_my_tendencies).layer(middleware::from_fn_with_state(
+                app_state.clone(),
+                session::jwt_auth,
+            )),
+        )
+        .route(
             "/games/:game_id",
             get(player::get_completed_game).layer(middleware::from_fn_with_state(
                 app_state.clone(),
