@@ -105,6 +105,14 @@ src/
 - `POST /session` - Create new session with auto-generated username
 - `GET /session/validate` - Validate session (requires X-Session-ID header)
 - `POST /session/avatar` - Save the avatar design the player picked (authenticated)
+- `POST /session/link-code` - Make a one-time code, good for 10 minutes, for another device (authenticated)
+- `POST /session/link` - Join the player who made a code: this player's games move over and its session ends (authenticated)
+
+**Player Data** (all authenticated)
+- `GET /player/me/stats`, `GET /player/me/games` - Stats and recent games
+- `POST /player/me/offline-games` - Save 1 to 20 games played against bots on a device; each is replayed against the rules
+- `GET /player/me/offline-games?before=&limit=` - The player's offline games with every hand, newest first
+- `DELETE /player/me` - Delete the player; games with other people stay, without their name
 
 **Room Management**
 - `POST /room` - Create room (returns pet-name ID)
