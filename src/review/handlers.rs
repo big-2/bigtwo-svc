@@ -1,7 +1,7 @@
 use std::{sync::OnceLock, time::Duration};
 
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     Extension, Json,
 };
 use reqwest::Client;
@@ -13,11 +13,14 @@ use crate::{
     bot::ai_strategy::build_bot_service_url_from_env,
     session::SessionClaims,
     shared::{AppError, AppState},
-    stats::CompletedGameDetailResponse,
+    stats::{CompletedGameDetailResponse, StatsGameFilter},
 };
 
 const REPLAY_PATH: &str = "/api/v1/review/replay";
 const COMPARE_PATH: &str = "/api/v1/review/compare";
+const TENDENCIES_PATH: &str = "/api/v1/review/tendencies";
+/// How many of the player's latest games their tendencies come from.
+const TENDENCY_GAMES: u32 = 20;
 /// Comparing moves plays out hundreds of games, and may first wait for another review.
 const REVIEW_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -55,6 +58,53 @@ pub struct TurnReviewResponse {
     made_win_chance: f64,
     other_win_chance: f64,
     reason: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TendenciesQuery {
+    #[serde(default)]
+    filter: StatsGameFilter,
+}
+
+#[derive(Debug, Serialize)]
+struct GameToScan {
+    review_id: String,
+    positions: Vec<ReviewPosition>,
+}
+
+#[derive(Debug, Serialize)]
+struct TendenciesRequest {
+    games: Vec<GameToScan>,
+}
+
+/// The player's clear mistakes in their latest games. Worked out on every request, never stored.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct TendenciesResponse {
+    /// Newest first. Games that cannot be reviewed are left out.
+    games: Vec<TendencyGame>,
+    situations: Vec<SituationSummary>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct TendencyGame {
+    #[serde(rename(deserialize = "review_id"))]
+    game_id: String,
+    turns: u32, // only turns with more than one legal move
+    mistakes: Vec<TendencyMistake>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct TendencyMistake {
+    sequence: u32,
+    tag: String,
+    cost: f64, // in cards, with a win worth 12
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SituationSummary {
+    situation: String, // lead, single, pair, triple or five_card
+    turns: u32,
+    mistakes: u32,
 }
 
 #[derive(Debug, Serialize)]
@@ -120,16 +170,74 @@ pub async fn get_turn_review(
     Ok(Json(ask_bot_service(COMPARE_PATH, &request).await?))
 }
 
+/// GET /player/me/tendencies
+///
+/// The kinds of mistakes the player makes, from their latest games. Takes several seconds.
+#[instrument(skip(state, claims))]
+pub async fn get_my_tendencies(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Query(query): Query<TendenciesQuery>,
+) -> Result<Json<TendenciesResponse>, AppError> {
+    let player_uuid = player_uuid(&state, &claims).await?;
+    let failed = |e| AppError::DatabaseError(format!("Failed to get recent games: {}", e));
+    let recent = state
+        .stats_service
+        .get_recent_games_for_player(&player_uuid, TENDENCY_GAMES, None, query.filter)
+        .await
+        .map_err(failed)?;
+
+    let mut games = Vec::new();
+    for summary in recent.games {
+        let game = state
+            .stats_service
+            .get_completed_game_for_player(&player_uuid, &summary.game_id)
+            .await
+            .map_err(failed)?;
+        // Games from before starting hands were stored cannot be replayed.
+        if let Some(turns) = game.and_then(|game| replayed_turns(&game, &player_uuid).ok()) {
+            games.push(GameToScan {
+                review_id: summary.game_id,
+                positions: turns
+                    .into_iter()
+                    .map(ReviewPosition::without_hidden_cards)
+                    .collect(),
+            });
+        }
+    }
+    if games.is_empty() {
+        return Ok(Json(TendenciesResponse::default()));
+    }
+    Ok(Json(
+        ask_bot_service(TENDENCIES_PATH, &TendenciesRequest { games }).await?,
+    ))
+}
+
+async fn player_uuid(state: &AppState, claims: &SessionClaims) -> Result<String, AppError> {
+    state
+        .session_service
+        .get_player_uuid_by_session(&claims.session_id)
+        .await?
+        .ok_or_else(|| AppError::Unauthorized("No player UUID for session".to_string()))
+}
+
+fn replayed_turns(
+    game: &CompletedGameDetailResponse,
+    player_uuid: &str,
+) -> Result<Vec<ReviewPosition>, ReplayError> {
+    player_turns(game, player_uuid).inspect_err(|e| {
+        if *e != ReplayError::MissingHands {
+            error!(error = %e, game_id = %game.game_id, "Completed game does not replay");
+        }
+    })
+}
+
 async fn replay(
     state: &AppState,
     claims: &SessionClaims,
     game_id: &str,
 ) -> Result<(CompletedGameDetailResponse, String, Vec<ReviewPosition>), AppError> {
-    let player_uuid = state
-        .session_service
-        .get_player_uuid_by_session(&claims.session_id)
-        .await?
-        .ok_or_else(|| AppError::Unauthorized("No player UUID for session".to_string()))?;
+    let player_uuid = player_uuid(state, claims).await?;
 
     let game = state
         .stats_service
@@ -138,12 +246,8 @@ async fn replay(
         .map_err(|e| AppError::DatabaseError(format!("Failed to get completed game: {}", e)))?
         .ok_or_else(|| AppError::NotFound("Completed game not found".to_string()))?;
 
-    let positions = player_turns(&game, &player_uuid).map_err(|e| {
-        if e != ReplayError::MissingHands {
-            error!(error = %e, "Completed game does not replay");
-        }
-        AppError::Conflict("This game can't be reviewed.".to_string())
-    })?;
+    let positions = replayed_turns(&game, &player_uuid)
+        .map_err(|_| AppError::Conflict("This game can't be reviewed.".to_string()))?;
     Ok((game, player_uuid, positions))
 }
 
@@ -211,4 +315,23 @@ async fn ask_bot_service<Q: Serialize, R: DeserializeOwned>(
         warn!(error = %e, path, "Game review failed");
         AppError::ServiceUnavailable("Reviews are unavailable right now.".to_string())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tendencies_name_the_game_by_its_id() {
+        let answer = serde_json::json!({
+            "strategy_id": "balanced_v1",
+            "games": [{"review_id": "g1", "turns": 9, "mistakes": [{"sequence": 5, "tag": "spent_two", "cost": 1.5}]}],
+            "situations": [{"situation": "lead", "turns": 9, "mistakes": 1}],
+        });
+        let tendencies: TendenciesResponse = serde_json::from_value(answer).unwrap();
+        let sent = serde_json::to_value(tendencies).unwrap();
+        assert_eq!(sent["games"][0]["game_id"], "g1");
+        assert_eq!(sent["games"][0]["mistakes"][0]["tag"], "spent_two");
+        assert_eq!(sent["situations"][0]["situation"], "lead");
+    }
 }

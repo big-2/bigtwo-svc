@@ -4,4 +4,4 @@
 mod handlers;
 mod replay;
 
-pub use handlers::{get_game_review, get_turn_review};
+pub use handlers::{get_game_review, get_my_tendencies, get_turn_review};
