@@ -20,7 +20,7 @@ const REPLAY_PATH: &str = "/api/v1/review/replay";
 const COMPARE_PATH: &str = "/api/v1/review/compare";
 const TENDENCIES_PATH: &str = "/api/v1/review/tendencies";
 /// How many of the player's latest games their tendencies come from.
-const TENDENCY_GAMES: u32 = 20;
+const TENDENCY_GAMES: u32 = 100;
 /// Comparing moves plays out hundreds of games, and may first wait for another review.
 const REVIEW_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -82,6 +82,10 @@ struct TendenciesRequest {
 pub struct TendenciesResponse {
     /// Newest first. Games that cannot be reviewed are left out.
     games: Vec<TendencyGame>,
+    /// How many games there are to cover. The bot service stops after a while and remembers what it
+    /// has done, so when this is more than `games`, asking again covers more.
+    #[serde(skip_deserializing)]
+    games_to_check: usize,
     situations: Vec<SituationSummary>,
 }
 
@@ -180,37 +184,34 @@ pub async fn get_my_tendencies(
     Query(query): Query<TendenciesQuery>,
 ) -> Result<Json<TendenciesResponse>, AppError> {
     let player_uuid = player_uuid(&state, &claims).await?;
-    let failed = |e| AppError::DatabaseError(format!("Failed to get recent games: {}", e));
-    let recent = state
+    let games: Vec<_> = state
         .stats_service
-        .get_recent_games_for_player(&player_uuid, TENDENCY_GAMES, None, query.filter)
+        .get_latest_completed_games_for_player(&player_uuid, TENDENCY_GAMES, query.filter)
         .await
-        .map_err(failed)?;
-
-    let mut games = Vec::new();
-    for summary in recent.games {
-        let game = state
-            .stats_service
-            .get_completed_game_for_player(&player_uuid, &summary.game_id)
-            .await
-            .map_err(failed)?;
-        // Games from before starting hands were stored cannot be replayed.
-        if let Some(turns) = game.and_then(|game| replayed_turns(&game, &player_uuid).ok()) {
-            games.push(GameToScan {
-                review_id: summary.game_id,
+        .map_err(|e| AppError::DatabaseError(format!("Failed to get recent games: {}", e)))?
+        .into_iter()
+        .filter_map(|game| {
+            // Games from before starting hands were stored cannot be replayed.
+            let turns = replayed_turns(&game, &player_uuid).ok()?;
+            Some(GameToScan {
+                review_id: game.game_id,
                 positions: turns
                     .into_iter()
                     .map(ReviewPosition::without_hidden_cards)
                     .collect(),
-            });
-        }
-    }
+            })
+        })
+        .collect();
     if games.is_empty() {
         return Ok(Json(TendenciesResponse::default()));
     }
-    Ok(Json(
-        ask_bot_service(TENDENCIES_PATH, &TendenciesRequest { games }).await?,
-    ))
+    let games_to_check = games.len();
+    let tendencies: TendenciesResponse =
+        ask_bot_service(TENDENCIES_PATH, &TendenciesRequest { games }).await?;
+    Ok(Json(TendenciesResponse {
+        games_to_check,
+        ..tendencies
+    }))
 }
 
 async fn player_uuid(state: &AppState, claims: &SessionClaims) -> Result<String, AppError> {
@@ -331,6 +332,7 @@ mod tests {
         let tendencies: TendenciesResponse = serde_json::from_value(answer).unwrap();
         let sent = serde_json::to_value(tendencies).unwrap();
         assert_eq!(sent["games"][0]["game_id"], "g1");
+        assert_eq!(sent["games_to_check"], 0); // filled in by the handler
         assert_eq!(sent["games"][0]["mistakes"][0]["tag"], "spent_two");
         assert_eq!(sent["situations"][0]["situation"], "lead");
     }
