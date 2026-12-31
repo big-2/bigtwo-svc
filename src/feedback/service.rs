@@ -70,6 +70,14 @@ impl FeedbackService {
     pub async fn has_submitted(&self, player_uuid: &str) -> Result<bool, FeedbackError> {
         self.repository.has_submitted(player_uuid).await
     }
+
+    pub async fn merge_player(&self, from: &str, to: &str) -> Result<(), FeedbackError> {
+        self.repository.merge_player(from, to).await
+    }
+
+    pub async fn delete_player(&self, player_uuid: &str) -> Result<(), FeedbackError> {
+        self.repository.delete_player(player_uuid).await
+    }
 }
 
 #[cfg(test)]

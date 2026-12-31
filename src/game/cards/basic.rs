@@ -133,7 +133,7 @@ impl Ord for Rank {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Card {
     pub suit: Suit,
     pub rank: Rank,
@@ -160,7 +160,7 @@ impl Card {
     }
 
     pub fn from_string(s: &str) -> Result<Self, HandError> {
-        if s.len() != 2 {
+        if s.len() != 2 || !s.is_ascii() {
             return Err(HandError::InvalidHandType);
         }
 

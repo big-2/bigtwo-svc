@@ -23,6 +23,11 @@ pub trait FeedbackRepository: Send + Sync {
     /// Whether this player has ever submitted feedback.
     async fn has_submitted(&self, player_uuid: &str) -> Result<bool, FeedbackError>;
 
+    /// Gives `from`'s feedback to `to`, unless `to` has their own.
+    async fn merge_player(&self, from: &str, to: &str) -> Result<(), FeedbackError>;
+
+    async fn delete_player(&self, player_uuid: &str) -> Result<(), FeedbackError>;
+
     /// Best-effort resolution of the game a player just finished in `room_id`.
     /// Returns `None` when no recent completed game is known, which is always
     /// acceptable - `game_id` is context, not a requirement.
@@ -95,6 +100,28 @@ impl FeedbackRepository for PostgresFeedbackRepository {
 
         row.try_get::<bool, _>("submitted")
             .map_err(|e| FeedbackError::Repository(e.to_string()))
+    }
+
+    async fn merge_player(&self, from: &str, to: &str) -> Result<(), FeedbackError> {
+        sqlx::query(
+            "UPDATE game_feedback SET player_uuid = $2 WHERE player_uuid = $1
+             AND NOT EXISTS (SELECT 1 FROM game_feedback WHERE player_uuid = $2)",
+        )
+        .bind(from)
+        .bind(to)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| FeedbackError::Repository(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn delete_player(&self, player_uuid: &str) -> Result<(), FeedbackError> {
+        sqlx::query("DELETE FROM game_feedback WHERE player_uuid = $1 OR session_id = $1")
+            .bind(player_uuid)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| FeedbackError::Repository(e.to_string()))?;
+        Ok(())
     }
 
     async fn resolve_recent_game_id(&self, room_id: &str) -> Result<Option<String>, FeedbackError> {
@@ -179,6 +206,25 @@ impl FeedbackRepository for InMemoryFeedbackRepository {
 
     async fn has_submitted(&self, player_uuid: &str) -> Result<bool, FeedbackError> {
         Ok(self.by_player.read().await.contains_key(player_uuid))
+    }
+
+    async fn merge_player(&self, from: &str, to: &str) -> Result<(), FeedbackError> {
+        let mut store = self.by_player.write().await;
+        if !store.contains_key(to) {
+            if let Some(mut record) = store.remove(from) {
+                record.player_uuid = to.to_string();
+                store.insert(to.to_string(), record);
+            }
+        }
+        Ok(())
+    }
+
+    async fn delete_player(&self, player_uuid: &str) -> Result<(), FeedbackError> {
+        self.by_player
+            .write()
+            .await
+            .retain(|player, record| player != player_uuid && record.session_id != player_uuid);
+        Ok(())
     }
 
     async fn resolve_recent_game_id(&self, room_id: &str) -> Result<Option<String>, FeedbackError> {

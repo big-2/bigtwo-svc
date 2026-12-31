@@ -13,6 +13,7 @@ use crate::{
 use super::{
     calculators::{CardCountScoreCalculator, TenPlusMultiplierCalculator},
     collectors::{CardsRemainingCollector, WinLossCollector},
+    offline::{self, OfflineGame},
     repository::{GameHistoryRepository, StatsRepository},
     CalculationContext, CollectedData, GameResult, PlayerGameResult, RoomStats, ScoreCalculator,
     StatCollector, StatsError, StatsGameFilter,
@@ -51,48 +52,16 @@ impl StatsService {
         let game_number = self.next_game_number(room_id).await?;
         let had_bots = self.room_contains_bots(room_id).await;
 
-        let collected = self.collect_all(game, winner_uuid).await?;
-
-        let player_metadata: Vec<(String, usize)> = game
-            .players()
-            .iter()
-            .map(|p| (p.uuid.clone(), p.cards.len()))
-            .collect();
-
-        let (raw_scores, final_scores) = self.calculate_scores(
-            &player_metadata,
-            &collected,
-            room_id,
-            game_number,
-            winner_uuid,
-            had_bots,
-            completed_at,
-        );
-
-        let player_results =
-            self.build_player_results(game, winner_uuid, &raw_scores, &final_scores);
-        let moves = game
-            .move_log()
-            .iter()
-            .map(|mv| super::GameMoveResult {
-                sequence: mv.sequence,
-                player_uuid: mv.player_uuid.clone(),
-                action: mv.action,
-                cards: mv.cards.clone(),
-            })
-            .collect();
-
-        let game_result = GameResult {
-            game_id: format!("{}:{}", game.id(), game.created_at().timestamp_millis()),
-            room_id: room_id.to_string(),
-            game_number,
-            winner_uuid: winner_uuid.to_string(),
-            players: player_results,
-            moves,
-            started_at: game.created_at(),
-            completed_at,
-            had_bots,
-        };
+        let game_result = self
+            .score_game(
+                room_id,
+                game_number,
+                game,
+                winner_uuid,
+                had_bots,
+                completed_at,
+            )
+            .await?;
 
         let inserted = if let Some(history_repository) = &self.game_history_repository {
             history_repository
@@ -118,6 +87,132 @@ impl StatsService {
         let updated_room_stats = self.repository.record_game(game_result.clone()).await?;
 
         Ok((game_result, updated_room_stats))
+    }
+
+    /// Saves a game played on a device. False when it does not follow the rules or its id is
+    /// taken by someone else. Saving the same game again changes nothing.
+    pub async fn record_offline_game(
+        &self,
+        player_uuid: &str,
+        display_name: &str,
+        upload: &OfflineGame,
+    ) -> Result<bool, StatsError> {
+        let Some(replayed) = upload.replay(player_uuid, display_name) else {
+            return Ok(false);
+        };
+        let completed_at = upload.finished_at.min(chrono::Utc::now());
+        let mut game_result = self
+            .score_game(
+                offline::ROOM_ID,
+                1,
+                &replayed.game,
+                &replayed.winner_uuid,
+                true,
+                completed_at,
+            )
+            .await?;
+        game_result.game_id = replayed.game_id;
+        game_result.started_at = completed_at;
+
+        let history = self.history()?;
+        if history.record_completed_game(&game_result).await? {
+            return Ok(true);
+        }
+        let stored = history
+            .get_completed_game_for_player(player_uuid, &game_result.game_id)
+            .await?;
+        Ok(stored.is_some())
+    }
+
+    /// The player's games from devices, newest first.
+    pub async fn get_offline_games(
+        &self,
+        player_uuid: &str,
+        limit: u32,
+        before: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<(Vec<OfflineGame>, Option<chrono::DateTime<chrono::Utc>>), StatsError> {
+        let stored = self
+            .history()?
+            .get_games_with_hands(player_uuid, offline::ROOM_ID, before, limit)
+            .await?;
+        // A short page is the last one.
+        let next_before = stored
+            .last()
+            .filter(|_| stored.len() == limit as usize)
+            .map(|game| game.completed_at);
+        let games = stored
+            .iter()
+            .filter_map(|game| OfflineGame::from_stored(game, player_uuid))
+            .collect();
+        Ok((games, next_before))
+    }
+
+    /// Gives one player's history to another.
+    pub async fn merge_player(&self, from: &str, to: &str) -> Result<(), StatsError> {
+        self.history()?.merge_player(from, to).await
+    }
+
+    /// Removes a player from history, keeping other people's games.
+    pub async fn delete_player(&self, player_uuid: &str) -> Result<(), StatsError> {
+        self.history()?.delete_player(player_uuid).await
+    }
+
+    fn history(&self) -> Result<&Arc<dyn GameHistoryRepository>, StatsError> {
+        self.game_history_repository
+            .as_ref()
+            .ok_or_else(|| StatsError::Repository("Game history is not configured".to_string()))
+    }
+
+    async fn score_game(
+        &self,
+        room_id: &str,
+        game_number: u32,
+        game: &Game,
+        winner_uuid: &str,
+        had_bots: bool,
+        completed_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<GameResult, StatsError> {
+        let collected = self.collect_all(game, winner_uuid).await?;
+
+        let player_metadata: Vec<(String, usize)> = game
+            .players()
+            .iter()
+            .map(|p| (p.uuid.clone(), p.cards.len()))
+            .collect();
+
+        let (raw_scores, final_scores) = self.calculate_scores(
+            &player_metadata,
+            &collected,
+            room_id,
+            game_number,
+            winner_uuid,
+            had_bots,
+            completed_at,
+        );
+
+        let players = self.build_player_results(game, winner_uuid, &raw_scores, &final_scores);
+        let moves = game
+            .move_log()
+            .iter()
+            .map(|mv| super::GameMoveResult {
+                sequence: mv.sequence,
+                player_uuid: mv.player_uuid.clone(),
+                action: mv.action,
+                cards: mv.cards.clone(),
+            })
+            .collect();
+
+        Ok(GameResult {
+            game_id: format!("{}:{}", game.id(), game.created_at().timestamp_millis()),
+            room_id: room_id.to_string(),
+            game_number,
+            winner_uuid: winner_uuid.to_string(),
+            players,
+            moves,
+            started_at: game.created_at(),
+            completed_at,
+            had_bots,
+        })
     }
 
     pub async fn get_room_stats(&self, room_id: &str) -> Result<Option<RoomStats>, StatsError> {
@@ -751,5 +846,200 @@ mod tests {
 
         let call_count = *test_collector.calls.lock().await;
         assert_eq!(call_count, 1);
+    }
+
+    const HUMAN_A: &str = "aaaaaaaa-0000-0000-0000-000000000000";
+    const HUMAN_B: &str = "bbbbbbbb-0000-0000-0000-000000000000";
+    const HUMAN_C: &str = "cccccccc-0000-0000-0000-000000000000";
+
+    fn offline_game(number: u8, minutes_ago: i64) -> OfflineGame {
+        let mut game =
+            offline::tests::sample(&format!("00000000-0000-4000-8000-0000000000{number:02}"));
+        // Whole seconds survive a database unchanged.
+        game.finished_at =
+            chrono::DateTime::from_timestamp(chrono::Utc::now().timestamp() - minutes_ago * 60, 0)
+                .unwrap();
+        game
+    }
+
+    async fn games_of(
+        service: &StatsService,
+        player: &str,
+    ) -> Vec<super::super::PlayerRecentGameSummary> {
+        service
+            .get_recent_games_for_player(player, 50, None, StatsGameFilter::All)
+            .await
+            .unwrap()
+            .games
+    }
+
+    /// A game in a room between these two and two bots, won by the first.
+    async fn online_game(service: &StatsService, room: &str, first: &str, second: &str) {
+        let replayed = offline_game(99, 0).replay(first, "First").unwrap();
+        let mut seats: Vec<_> = replayed
+            .game
+            .players()
+            .iter()
+            .map(|p| {
+                let hand = replayed.game.starting_hands()[&p.uuid].clone();
+                (p.name.clone(), p.uuid.clone(), hand)
+            })
+            .collect();
+        seats[1].1 = second.to_string();
+        let mut game = Game::new_game_with_cards(room.to_string(), seats).unwrap();
+        for mv in replayed.game.move_log() {
+            let player = game.current_player_turn();
+            game.play_cards(&player, &mv.cards).unwrap();
+        }
+        service
+            .process_completed_game(room, &game, first)
+            .await
+            .unwrap();
+    }
+
+    /// The same rules for both history repositories.
+    pub async fn offline_history_rules(service: StatsService) {
+        let record = |player: &'static str, game: OfflineGame| {
+            let service = &service;
+            async move {
+                service
+                    .record_offline_game(player, "Name", &game)
+                    .await
+                    .unwrap()
+            }
+        };
+
+        // Saved once however often it is sent, and refused for anyone else.
+        let first = offline_game(1, 30);
+        assert!(record(HUMAN_A, first.clone()).await);
+        assert!(record(HUMAN_A, first.clone()).await);
+        assert!(!record(HUMAN_B, first.clone()).await);
+        let mut unfinished = offline_game(2, 20);
+        unfinished.moves.pop();
+        assert!(!record(HUMAN_A, unfinished).await);
+        assert_eq!(games_of(&service, HUMAN_A).await.len(), 1);
+        assert!(games_of(&service, HUMAN_B).await.is_empty());
+
+        // A time in the future becomes now, and the start is not known.
+        let mut future = offline_game(3, 0);
+        future.finished_at = chrono::Utc::now() + chrono::Duration::days(3);
+        assert!(record(HUMAN_A, future).await);
+        let stored = service
+            .get_completed_game_for_player(HUMAN_A, "offline-00000000-0000-4000-8000-000000000003")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(stored.completed_at <= chrono::Utc::now());
+        assert_eq!(stored.started_at, stored.completed_at);
+        assert!(stored.had_bots);
+        assert_eq!(stored.room_id, "offline");
+        assert_eq!(stored.winner_uuid, HUMAN_A);
+        // Three opponents with 13 cards each, doubled
+        let scores: i32 = stored.players.iter().map(|p| p.final_score).sum();
+        assert_eq!(scores, 78);
+
+        // Downloads match what was uploaded, a page at a time.
+        assert!(record(HUMAN_A, offline_game(4, 10)).await);
+        let (page, next) = service.get_offline_games(HUMAN_A, 2, None).await.unwrap();
+        let (rest, end) = service.get_offline_games(HUMAN_A, 2, next).await.unwrap();
+        assert_eq!((page.len(), rest.len(), end), (2, 1, None));
+        assert_eq!(rest[0].id, first.id);
+        assert_eq!(rest[0].level, first.level);
+        assert_eq!(rest[0].hands, first.hands);
+        assert_eq!(rest[0].moves, first.moves);
+        assert_eq!(rest[0].finished_at, first.finished_at);
+
+        // Linking B to C moves B's games, but not one they both played.
+        assert!(record(HUMAN_B, offline_game(5, 5)).await);
+        online_game(&service, "solo", HUMAN_B, "bot-x").await;
+        online_game(&service, "both", HUMAN_B, HUMAN_C).await;
+        service.merge_player(HUMAN_B, HUMAN_C).await.unwrap();
+        assert_eq!(games_of(&service, HUMAN_B).await.len(), 1);
+        let merged = games_of(&service, HUMAN_C).await;
+        assert_eq!(merged.len(), 3);
+        assert_eq!(
+            merged.iter().filter(|g| g.winner_uuid == HUMAN_C).count(),
+            2
+        );
+        assert_eq!(
+            merged.iter().filter(|g| g.winner_uuid == HUMAN_B).count(),
+            1
+        );
+        let (moved, _) = service.get_offline_games(HUMAN_C, 50, None).await.unwrap();
+        assert_eq!(moved.len(), 1);
+
+        // Deleting keeps the game with another person, without the name.
+        online_game(&service, "shared", HUMAN_A, HUMAN_C).await;
+        let shared = games_of(&service, HUMAN_A).await[0].game_id.clone();
+        service.delete_player(HUMAN_A).await.unwrap();
+        assert!(games_of(&service, HUMAN_A).await.is_empty());
+        assert!(service
+            .get_player_profile_stats(HUMAN_A, "Name", StatsGameFilter::All)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(games_of(&service, HUMAN_C).await.len(), 4);
+        let kept = service
+            .get_completed_game_for_player(HUMAN_C, &shared)
+            .await
+            .unwrap()
+            .unwrap();
+        let deleted = kept
+            .players
+            .iter()
+            .find(|p| p.player_uuid == kept.winner_uuid)
+            .unwrap();
+        assert_ne!(deleted.player_uuid, HUMAN_A);
+        assert!(!deleted.is_bot);
+        assert_eq!(deleted.display_name.as_deref(), Some("Deleted player"));
+        assert!(kept.moves.iter().all(|mv| mv.player_uuid != HUMAN_A));
+    }
+
+    #[tokio::test]
+    async fn offline_history_rules_in_memory() {
+        let service = StatsService::builder(Arc::new(InMemoryStatsRepository::new()))
+            .with_game_history_repository(Arc::new(InMemoryGameHistoryRepository::new()))
+            .build();
+        offline_history_rules(service).await;
+    }
+
+    #[sqlx::test]
+    #[ignore = "requires PostgreSQL"]
+    async fn offline_history_rules_in_postgres(pool: sqlx::PgPool) {
+        use crate::stats::{PostgresGameHistoryRepository, PostgresStatsRepository};
+        let service = StatsService::builder(Arc::new(PostgresStatsRepository::new(pool.clone())))
+            .with_game_history_repository(Arc::new(PostgresGameHistoryRepository::new(
+                pool.clone(),
+            )))
+            .build();
+        offline_history_rules(service).await;
+
+        // Every total belongs to a player who still has games or is a bot.
+        let left: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM player_profile_stats WHERE player_uuid = ANY($1)",
+        )
+        .bind(vec![HUMAN_A.to_string()])
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(left, 0);
+    }
+
+    #[sqlx::test]
+    #[ignore = "requires PostgreSQL"]
+    async fn feedback_moves_and_is_deleted_in_postgres(pool: sqlx::PgPool) {
+        use crate::feedback::{
+            FeedbackRepository, FeedbackService, PostgresFeedbackRepository, SubmitFeedbackRequest,
+        };
+        let repository = Arc::new(PostgresFeedbackRepository::new(pool));
+        let service = FeedbackService::new(repository.clone());
+        let request: SubmitFeedbackRequest =
+            serde_json::from_value(serde_json::json!({ "rating": "up" })).unwrap();
+        service.submit(HUMAN_B, HUMAN_B, request).await.unwrap();
+        service.merge_player(HUMAN_B, HUMAN_A).await.unwrap();
+        assert!(repository.has_submitted(HUMAN_A).await.unwrap());
+        assert!(!repository.has_submitted(HUMAN_B).await.unwrap());
+        service.delete_player(HUMAN_A).await.unwrap();
+        assert!(!repository.has_submitted(HUMAN_A).await.unwrap());
     }
 }
