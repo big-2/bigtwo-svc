@@ -175,6 +175,22 @@ impl StatsService {
         }
     }
 
+    pub async fn get_latest_completed_games_for_player(
+        &self,
+        player_uuid: &str,
+        limit: u32,
+        filter: StatsGameFilter,
+    ) -> Result<Vec<super::CompletedGameDetailResponse>, StatsError> {
+        match &self.game_history_repository {
+            Some(repository) => {
+                repository
+                    .get_latest_completed_games_for_player(player_uuid, limit, filter)
+                    .await
+            }
+            None => Ok(vec![]),
+        }
+    }
+
     pub async fn reset_room_stats(&self, room_id: &str) -> Result<(), StatsError> {
         self.repository.reset_room_stats(room_id).await?;
         self.clear_room_lock(room_id).await;
