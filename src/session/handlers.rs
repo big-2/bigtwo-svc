@@ -1,8 +1,13 @@
-use axum::{extract::State, response::Json, Extension};
-use serde_json::{json, Value};
-use tracing::{info, instrument};
+use std::time::Instant;
 
-use super::types::{SessionClaims, SetAvatarRequest};
+use axum::{extract::State, response::Json, routing::post, Extension, Router};
+use serde_json::{json, Value};
+use tracing::{info, instrument, warn};
+
+use super::{
+    link::{normalize, LinkError, CODE_LIFETIME},
+    types::{LinkRequest, SessionClaims, SetAvatarRequest},
+};
 use crate::{
     event::RoomEvent,
     shared::{AppError, AppState},
@@ -76,6 +81,105 @@ pub async fn set_avatar(
     }
 
     Ok(Json(json!({ "avatar": request.avatar })))
+}
+
+/// The routes for linking devices, apart from `main` so that tests use the same router.
+pub fn link_routes(app_state: AppState) -> Router<AppState> {
+    Router::new()
+        .route("/session/link-code", post(create_link_code))
+        .route("/session/link", post(link_device))
+        .route_layer(axum::middleware::from_fn_with_state(
+            app_state,
+            super::jwt_auth,
+        ))
+}
+
+/// POST /session/link-code
+#[instrument(skip(state, claims))]
+async fn create_link_code(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+) -> Json<Value> {
+    let code = state
+        .session_service
+        .link_codes()
+        .create(&claims.session_id, Instant::now());
+    Json(json!({ "code": code, "expires_in": CODE_LIFETIME.as_secs() }))
+}
+
+/// POST /session/link
+///
+/// The caller joins the player who made the code. Their games move over and their own session
+/// ends.
+#[instrument(skip(state, claims, request))]
+async fn link_device(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Json(request): Json<LinkRequest>,
+) -> Result<Json<Value>, AppError> {
+    let caller = claims.session_id;
+    let code = normalize(&request.code);
+    let codes = state.session_service.link_codes();
+    let unknown = || AppError::NotFound("That code is wrong or has expired.".to_string());
+
+    let entry = codes
+        .find(&caller, &code, Instant::now())
+        .map_err(|error| match error {
+            LinkError::UnknownCode => unknown(),
+            LinkError::TooManyTries => {
+                AppError::BadRequest("Too many tries. Wait a few minutes.".to_string())
+            }
+        })?;
+    let player = entry.player_id.clone();
+    if player == caller {
+        return Err(AppError::BadRequest(
+            "That code is from this device.".to_string(),
+        ));
+    }
+    if state
+        .room_service
+        .get_current_room_for_player(&caller)
+        .await?
+        .is_some()
+    {
+        return Err(AppError::Conflict(
+            "Leave your room before using a code.".to_string(),
+        ));
+    }
+    let (session, avatar) = state
+        .session_service
+        .token_for(&player)
+        .await?
+        .ok_or_else(unknown)?;
+
+    if !codes.take(&code) {
+        return Err(unknown());
+    }
+    let merged = async {
+        state
+            .feedback_service
+            .merge_player(&caller, &player)
+            .await?;
+        state
+            .stats_service
+            .merge_player(&caller, &player)
+            .await
+            .map_err(|e| AppError::DatabaseError(format!("Failed to move games: {}", e)))
+    };
+    if let Err(error) = merged.await {
+        codes.put_back(&code, entry);
+        return Err(error);
+    }
+    // The games have moved, so the device gets its token even if this fails.
+    if let Err(error) = state.session_service.revoke_session(&caller).await {
+        warn!(%error, "Failed to end the session of a linked device");
+    }
+
+    Ok(Json(json!({
+        "session_id": session.session_id,
+        "username": session.username,
+        "avatar": avatar
+    })))
 }
 
 /// Returns the total number of players currently online

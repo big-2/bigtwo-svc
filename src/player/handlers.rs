@@ -1,17 +1,21 @@
 use axum::{
     extract::{Path, Query, State},
-    Extension, Json,
+    http::StatusCode,
+    middleware,
+    routing::{delete, get},
+    Extension, Json, Router,
 };
 use chrono::{DateTime, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::{
     bot::types::BotPlayer,
-    session::SessionClaims,
+    session::{self, SessionClaims},
     shared::{AppError, AppState},
     stats::{
-        CompletedGameDetailResponse, PlayerProfileStatsResponse, PlayerRecentGamesResponse,
-        StatsGameFilter,
+        offline::OfflineGame, CompletedGameDetailResponse, PlayerProfileStatsResponse,
+        PlayerRecentGamesResponse, StatsGameFilter,
     },
 };
 
@@ -95,6 +99,122 @@ pub async fn get_completed_game(
     populate_completed_game_display_names(&state, &player_uuid, &claims.username, &mut game).await;
 
     Ok(Json(game))
+}
+
+const MAX_UPLOAD: usize = 20;
+const MAX_OFFLINE_PAGE: u32 = 50;
+
+/// Offline games and account deletion, apart from `main` so that tests use the same router.
+pub fn routes(app_state: AppState) -> Router<AppState> {
+    Router::new()
+        .route(
+            "/player/me/offline-games",
+            get(get_offline_games).post(upload_offline_games),
+        )
+        .route("/player/me", delete(delete_me))
+        .route_layer(middleware::from_fn_with_state(app_state, session::jwt_auth))
+}
+
+#[derive(Deserialize)]
+struct UploadRequest {
+    /// Read one by one, so that a malformed game does not fail the others.
+    games: Vec<Value>,
+}
+
+#[derive(Serialize)]
+struct UploadResult {
+    id: String,
+    status: &'static str,
+}
+
+#[derive(Serialize)]
+struct UploadResponse {
+    results: Vec<UploadResult>,
+}
+
+/// POST /player/me/offline-games
+async fn upload_offline_games(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Json(request): Json<UploadRequest>,
+) -> Result<Json<UploadResponse>, AppError> {
+    if !(1..=MAX_UPLOAD).contains(&request.games.len()) {
+        return Err(AppError::BadRequest(format!(
+            "Send 1 to {MAX_UPLOAD} games."
+        )));
+    }
+    let mut results = Vec::with_capacity(request.games.len());
+    for value in request.games {
+        let id = value["id"].as_str().unwrap_or_default().to_string();
+        let saved = match serde_json::from_value::<OfflineGame>(value) {
+            Ok(game) => state
+                .stats_service
+                .record_offline_game(&claims.session_id, &claims.username, &game)
+                .await
+                .map_err(|e| AppError::DatabaseError(format!("Failed to save game: {}", e)))?,
+            Err(_) => false,
+        };
+        let status = if saved { "saved" } else { "rejected" };
+        results.push(UploadResult { id, status });
+    }
+    Ok(Json(UploadResponse { results }))
+}
+
+#[derive(Deserialize)]
+struct OfflineGamesQuery {
+    before: Option<DateTime<Utc>>,
+    limit: Option<u32>,
+}
+
+#[derive(Serialize)]
+struct OfflineGamesResponse {
+    games: Vec<OfflineGame>,
+    next_before: Option<DateTime<Utc>>,
+}
+
+/// GET /player/me/offline-games
+async fn get_offline_games(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Query(query): Query<OfflineGamesQuery>,
+) -> Result<Json<OfflineGamesResponse>, AppError> {
+    let limit = query
+        .limit
+        .unwrap_or(MAX_OFFLINE_PAGE)
+        .clamp(1, MAX_OFFLINE_PAGE);
+    let (games, next_before) = state
+        .stats_service
+        .get_offline_games(&claims.session_id, limit, query.before)
+        .await
+        .map_err(|e| AppError::DatabaseError(format!("Failed to get offline games: {}", e)))?;
+    Ok(Json(OfflineGamesResponse { games, next_before }))
+}
+
+/// DELETE /player/me
+async fn delete_me(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+) -> Result<StatusCode, AppError> {
+    let player = claims.session_id;
+    if state
+        .room_service
+        .get_current_room_for_player(&player)
+        .await?
+        .is_some()
+    {
+        return Err(AppError::Conflict(
+            "Leave your room before deleting your data.".to_string(),
+        ));
+    }
+    // The session goes last, so that a failure can be tried again.
+    state.feedback_service.delete_player(&player).await?;
+    state
+        .stats_service
+        .delete_player(&player)
+        .await
+        .map_err(|e| AppError::DatabaseError(format!("Failed to delete games: {}", e)))?;
+    state.session_service.revoke_session(&player).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 fn empty_player_profile(player_uuid: &str, display_name: &str) -> PlayerProfileStatsResponse {

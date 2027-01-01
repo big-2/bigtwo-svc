@@ -244,19 +244,21 @@ async fn status_without_a_token_is_rejected() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
-/// A structurally invalid token fails JWT decoding, which this codebase maps to
-/// `AppError::JwtError` -> 400 rather than 401. That is pre-existing behaviour
-/// shared by every authenticated route; asserted here so a future change to the
-/// auth error mapping is caught rather than silently altering the client contract.
+/// A token that cannot be read or was signed with another key must be a 401: that is
+/// what makes the client start a new session instead of failing on every request.
 #[tokio::test]
-async fn a_malformed_token_is_rejected() {
+async fn a_token_that_does_not_verify_is_unauthorized() {
     let app = TestApp::new();
+    let token = app.new_token().await;
+    let (signed, _) = token.rsplit_once('.').unwrap();
+    let forged = format!("{signed}.{}", "A".repeat(43));
 
-    let (status, _) = app
-        .post_feedback(Some("not-a-real-jwt"), json!({ "rating": "up" }))
-        .await;
-
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    for token in ["not-a-real-jwt", &forged] {
+        let (status, _) = app
+            .post_feedback(Some(token), json!({ "rating": "up" }))
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{token}");
+    }
     assert_eq!(app.feedback_repository.count().await, 0);
 }
 

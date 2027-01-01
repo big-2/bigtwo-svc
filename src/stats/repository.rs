@@ -46,6 +46,19 @@ pub trait GameHistoryRepository: Send + Sync {
         player_uuid: &str,
         game_id: &str,
     ) -> Result<Option<CompletedGameDetailResponse>, StatsError>;
+    /// The player's games in one room with every hand, newest first.
+    async fn get_games_with_hands(
+        &self,
+        player_uuid: &str,
+        room_id: &str,
+        before: Option<DateTime<Utc>>,
+        limit: u32,
+    ) -> Result<Vec<CompletedGameDetailResponse>, StatsError>;
+    /// Gives `from`'s games and totals to `to`. Games both played in are left as they are.
+    async fn merge_player(&self, from: &str, to: &str) -> Result<(), StatsError>;
+    /// Deletes the player's totals and games against bots only. In games with other people the
+    /// player becomes an unknown one.
+    async fn delete_player(&self, player_uuid: &str) -> Result<(), StatsError>;
     /// The player's latest games in full, newest first. For reading many games at once.
     async fn get_latest_completed_games_for_player(
         &self,
@@ -54,6 +67,8 @@ pub trait GameHistoryRepository: Send + Sync {
         filter: StatsGameFilter,
     ) -> Result<Vec<CompletedGameDetailResponse>, StatsError>;
 }
+
+const DELETED_PLAYER_NAME: &str = "Deleted player";
 
 #[derive(Debug, Default)]
 pub struct InMemoryStatsRepository {
@@ -421,6 +436,72 @@ impl GameHistoryRepository for InMemoryGameHistoryRepository {
         Ok(Some(build_game_detail_response(game)))
     }
 
+    async fn get_games_with_hands(
+        &self,
+        player_uuid: &str,
+        room_id: &str,
+        before: Option<DateTime<Utc>>,
+        limit: u32,
+    ) -> Result<Vec<CompletedGameDetailResponse>, StatsError> {
+        let mut games = self.list_games_for_player(player_uuid).await;
+        games.retain(|game| {
+            game.room_id == room_id && before.is_none_or(|before| game.completed_at < before)
+        });
+        Ok(games
+            .iter()
+            .rev()
+            .take(limit as usize)
+            .map(build_game_detail_response)
+            .collect())
+    }
+
+    async fn merge_player(&self, from: &str, to: &str) -> Result<(), StatsError> {
+        let mut store = self.completed_games.write().await;
+        for game in store.games.values_mut() {
+            if !game.players.iter().any(|p| p.uuid == to) {
+                rename_player(game, from, to, None);
+            }
+        }
+
+        let mut aggregates = self.profile_aggregates.write().await;
+        if let Some(moved) = aggregates.remove(from) {
+            let total = aggregates.entry(to.to_string()).or_default();
+            total.games_played += moved.games_played;
+            total.wins += moved.wins;
+            total.current_win_streak = total.current_win_streak.max(moved.current_win_streak);
+            total.best_win_streak = total.best_win_streak.max(moved.best_win_streak);
+            total.total_passes += moved.total_passes;
+            total.total_single_plays += moved.total_single_plays;
+            total.total_pair_plays += moved.total_pair_plays;
+            total.total_triple_plays += moved.total_triple_plays;
+            total.total_five_card_plays += moved.total_five_card_plays;
+            total.human_games_played += moved.human_games_played;
+            total.human_wins += moved.human_wins;
+            total.bot_games_played += moved.bot_games_played;
+            total.bot_wins += moved.bot_wins;
+        }
+        Ok(())
+    }
+
+    async fn delete_player(&self, player_uuid: &str) -> Result<(), StatsError> {
+        let mut store = self.completed_games.write().await;
+        let replacement = uuid::Uuid::new_v4().to_string();
+        store.games.retain(|_, game| {
+            !game.players.iter().any(|p| p.uuid == player_uuid)
+                || game.players.iter().any(|p| {
+                    p.uuid != player_uuid && !crate::bot::types::BotPlayer::is_bot_uuid(&p.uuid)
+                })
+        });
+        for game in store.games.values_mut() {
+            rename_player(game, player_uuid, &replacement, Some(DELETED_PLAYER_NAME));
+        }
+        let InMemoryCompletedGamesStore { games, order } = &mut *store;
+        order.retain(|id| games.contains_key(id));
+
+        self.profile_aggregates.write().await.remove(player_uuid);
+        Ok(())
+    }
+
     async fn get_latest_completed_games_for_player(
         &self,
         player_uuid: &str,
@@ -432,6 +513,21 @@ impl GameHistoryRepository for InMemoryGameHistoryRepository {
         games.sort_by_key(|game| std::cmp::Reverse(game.completed_at));
         games.truncate(limit as usize);
         Ok(games.iter().map(build_game_detail_response).collect())
+    }
+}
+
+fn rename_player(game: &mut GameResult, from: &str, to: &str, display_name: Option<&str>) {
+    for player in game.players.iter_mut().filter(|p| p.uuid == from) {
+        player.uuid = to.to_string();
+        if let Some(display_name) = display_name {
+            player.display_name = display_name.to_string();
+        }
+    }
+    for mv in game.moves.iter_mut().filter(|mv| mv.player_uuid == from) {
+        mv.player_uuid = to.to_string();
+    }
+    if game.winner_uuid == from {
+        game.winner_uuid = to.to_string();
     }
 }
 
@@ -1052,6 +1148,138 @@ impl GameHistoryRepository for PostgresGameHistoryRepository {
         .map_err(|e| StatsError::Repository(e.to_string()))?;
         self.load_games(&game_ids).await
     }
+
+    async fn get_games_with_hands(
+        &self,
+        player_uuid: &str,
+        room_id: &str,
+        before: Option<DateTime<Utc>>,
+        limit: u32,
+    ) -> Result<Vec<CompletedGameDetailResponse>, StatsError> {
+        let game_ids: Vec<String> = sqlx::query_scalar(
+            r#"
+            SELECT cg.game_id
+            FROM completed_game_players cgp
+            JOIN completed_games cg ON cg.game_id = cgp.game_id
+            WHERE cgp.player_uuid = $1
+              AND cg.room_id = $2
+              AND ($3::timestamptz IS NULL OR cg.completed_at < $3)
+            ORDER BY cg.completed_at DESC
+            LIMIT $4
+            "#,
+        )
+        .bind(player_uuid)
+        .bind(room_id)
+        .bind(before)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(repository_error)?;
+        self.load_games(&game_ids).await
+    }
+
+    async fn merge_player(&self, from: &str, to: &str) -> Result<(), StatsError> {
+        let mut tx = self.pool.begin().await.map_err(repository_error)?;
+        // The players table last: the others find the games both played in through it.
+        for statement in [
+            "UPDATE completed_games SET winner_uuid = $2 WHERE winner_uuid = $1
+             AND game_id NOT IN (SELECT game_id FROM completed_game_players WHERE player_uuid = $2)",
+            "UPDATE completed_game_moves SET player_uuid = $2 WHERE player_uuid = $1
+             AND game_id NOT IN (SELECT game_id FROM completed_game_players WHERE player_uuid = $2)",
+            "UPDATE completed_game_players SET player_uuid = $2 WHERE player_uuid = $1
+             AND game_id NOT IN (SELECT game_id FROM completed_game_players WHERE player_uuid = $2)",
+            "INSERT INTO player_profile_stats AS total (
+                 player_uuid, games_played, wins, current_win_streak, best_win_streak,
+                 total_turns, total_passes, total_plays, total_cards_played,
+                 total_single_plays, total_pair_plays, total_triple_plays, total_five_card_plays,
+                 human_games_played, human_wins, bot_games_played, bot_wins, updated_at)
+             SELECT $2, games_played, wins, current_win_streak, best_win_streak,
+                 total_turns, total_passes, total_plays, total_cards_played,
+                 total_single_plays, total_pair_plays, total_triple_plays, total_five_card_plays,
+                 human_games_played, human_wins, bot_games_played, bot_wins, NOW()
+             FROM player_profile_stats WHERE player_uuid = $1
+             ON CONFLICT (player_uuid) DO UPDATE SET
+                 games_played = total.games_played + EXCLUDED.games_played,
+                 wins = total.wins + EXCLUDED.wins,
+                 current_win_streak = GREATEST(total.current_win_streak, EXCLUDED.current_win_streak),
+                 best_win_streak = GREATEST(total.best_win_streak, EXCLUDED.best_win_streak),
+                 total_turns = total.total_turns + EXCLUDED.total_turns,
+                 total_passes = total.total_passes + EXCLUDED.total_passes,
+                 total_plays = total.total_plays + EXCLUDED.total_plays,
+                 total_cards_played = total.total_cards_played + EXCLUDED.total_cards_played,
+                 total_single_plays = total.total_single_plays + EXCLUDED.total_single_plays,
+                 total_pair_plays = total.total_pair_plays + EXCLUDED.total_pair_plays,
+                 total_triple_plays = total.total_triple_plays + EXCLUDED.total_triple_plays,
+                 total_five_card_plays = total.total_five_card_plays + EXCLUDED.total_five_card_plays,
+                 human_games_played = total.human_games_played + EXCLUDED.human_games_played,
+                 human_wins = total.human_wins + EXCLUDED.human_wins,
+                 bot_games_played = total.bot_games_played + EXCLUDED.bot_games_played,
+                 bot_wins = total.bot_wins + EXCLUDED.bot_wins,
+                 updated_at = NOW()",
+        ] {
+            sqlx::query(statement)
+                .bind(from)
+                .bind(to)
+                .execute(&mut *tx)
+                .await
+                .map_err(repository_error)?;
+        }
+        sqlx::query("DELETE FROM player_profile_stats WHERE player_uuid = $1")
+            .bind(from)
+            .execute(&mut *tx)
+            .await
+            .map_err(repository_error)?;
+        tx.commit().await.map_err(repository_error)
+    }
+
+    async fn delete_player(&self, player_uuid: &str) -> Result<(), StatsError> {
+        let mut tx = self.pool.begin().await.map_err(repository_error)?;
+        // Players and moves go with their game.
+        for statement in [
+            "DELETE FROM completed_games
+             WHERE game_id IN (SELECT game_id FROM completed_game_players WHERE player_uuid = $1)
+               AND NOT EXISTS (
+                   SELECT 1 FROM completed_game_players other
+                   WHERE other.game_id = completed_games.game_id
+                     AND other.player_uuid <> $1
+                     AND other.player_uuid NOT LIKE 'bot-%')",
+            "DELETE FROM player_profile_stats WHERE player_uuid = $1",
+        ] {
+            sqlx::query(statement)
+                .bind(player_uuid)
+                .execute(&mut *tx)
+                .await
+                .map_err(repository_error)?;
+        }
+
+        let replacement = uuid::Uuid::new_v4().to_string();
+        for statement in [
+            "UPDATE completed_games SET winner_uuid = $2 WHERE winner_uuid = $1",
+            "UPDATE completed_game_moves SET player_uuid = $2 WHERE player_uuid = $1",
+        ] {
+            sqlx::query(statement)
+                .bind(player_uuid)
+                .bind(&replacement)
+                .execute(&mut *tx)
+                .await
+                .map_err(repository_error)?;
+        }
+        sqlx::query(
+            "UPDATE completed_game_players SET player_uuid = $2, display_name = $3
+             WHERE player_uuid = $1",
+        )
+        .bind(player_uuid)
+        .bind(&replacement)
+        .bind(DELETED_PLAYER_NAME)
+        .execute(&mut *tx)
+        .await
+        .map_err(repository_error)?;
+        tx.commit().await.map_err(repository_error)
+    }
+}
+
+fn repository_error(error: sqlx::Error) -> StatsError {
+    StatsError::Repository(error.to_string())
 }
 
 fn build_game_detail_response(game: &GameResult) -> CompletedGameDetailResponse {

@@ -74,6 +74,14 @@ async fn main() {
         std::process::exit(1);
     }
 
+    // The fallback secret is public, so with it anyone could sign in as any stored player.
+    if std::env::var("DATABASE_URL").is_ok()
+        && std::env::var("JWT_SECRET").map_or(true, |secret| secret.trim().is_empty())
+    {
+        error!("JWT_SECRET must be set when DATABASE_URL is");
+        std::process::exit(1);
+    }
+
     // Create shared application state with dependency injection
     // Smart configuration: Use PostgreSQL if DATABASE_URL is set, otherwise in-memory
     let postgres_pool = match std::env::var("DATABASE_URL") {
@@ -355,6 +363,8 @@ async fn main() {
         )
         .route("/ws/:room_id", get(websockets::websocket_handler))
         .merge(feedback::routes(app_state.clone()))
+        .merge(player::routes(app_state.clone()))
+        .merge(session::link_routes(app_state.clone()))
         .layer(cors)
         .layer(TraceLayer::new_for_http())
         .with_state(app_state);

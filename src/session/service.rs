@@ -6,6 +6,7 @@ use tracing::{debug, instrument, warn};
 use super::{
     creator::{SessionCreationConfig, SessionCreator},
     generators::PetNameUsernameGenerator,
+    link::LinkCodes,
     repository::SessionRepository,
     token::TokenConfig,
     types::{SessionClaims, SessionResponse},
@@ -35,6 +36,7 @@ pub struct SessionService {
     player_mapping: Arc<dyn PlayerMappingService>,
     #[allow(dead_code)] // Legacy in-memory mapping - now stored in database
     session_to_player_uuid: Arc<RwLock<HashMap<String, String>>>, // session_id -> player_uuid
+    link_codes: LinkCodes,
 }
 
 impl SessionService {
@@ -61,7 +63,40 @@ impl SessionService {
             repository,
             player_mapping,
             session_to_player_uuid,
+            link_codes: LinkCodes::default(),
         }
+    }
+
+    pub fn link_codes(&self) -> &LinkCodes {
+        &self.link_codes
+    }
+
+    /// Another token for an existing player, for a device joining them, with their avatar.
+    /// None if the player is gone.
+    #[instrument(skip(self))]
+    pub async fn token_for(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<(SessionResponse, Option<String>)>, AppError> {
+        let Some(mut session) = self
+            .repository
+            .get_session(session_id)
+            .await?
+            .filter(|session| !session.is_expired())
+        else {
+            return Ok(None);
+        };
+        // The new device's token is only good for as long as the stored session.
+        session.extend_expiration(self.token_config.expiration_days);
+        self.repository.update_session(&session).await?;
+        let token = self
+            .token_config
+            .create_token(session.id.clone(), session.username.clone())?;
+        let response = SessionResponse {
+            session_id: token,
+            username: session.username,
+        };
+        Ok(Some((response, session.avatar)))
     }
 
     /// Creates a new session with a generated username and JWT token
@@ -159,6 +194,8 @@ impl SessionService {
             let mut session_uuid_map = self.session_to_player_uuid.write().await;
             session_uuid_map.remove(session_id);
         }
+
+        self.link_codes.remove_player(session_id);
 
         // Clean up player UUID → playername mapping
         if let Some(uuid) = player_uuid {

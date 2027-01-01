@@ -4,6 +4,7 @@ pub mod service;
 
 mod errors;
 pub mod models;
+pub mod offline;
 pub mod repository;
 
 pub use errors::StatsError;
