@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use sqlx::{postgres::PgRow, PgPool, Row};
+use sqlx::{PgPool, Row};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -59,6 +59,13 @@ pub trait GameHistoryRepository: Send + Sync {
     /// Deletes the player's totals and games against bots only. In games with other people the
     /// player becomes an unknown one.
     async fn delete_player(&self, player_uuid: &str) -> Result<(), StatsError>;
+    /// The player's latest games in full, newest first. For reading many games at once.
+    async fn get_latest_completed_games_for_player(
+        &self,
+        player_uuid: &str,
+        limit: u32,
+        filter: StatsGameFilter,
+    ) -> Result<Vec<CompletedGameDetailResponse>, StatsError>;
 }
 
 const DELETED_PLAYER_NAME: &str = "Deleted player";
@@ -494,6 +501,19 @@ impl GameHistoryRepository for InMemoryGameHistoryRepository {
         self.profile_aggregates.write().await.remove(player_uuid);
         Ok(())
     }
+
+    async fn get_latest_completed_games_for_player(
+        &self,
+        player_uuid: &str,
+        limit: u32,
+        filter: StatsGameFilter,
+    ) -> Result<Vec<CompletedGameDetailResponse>, StatsError> {
+        let mut games = self.list_games_for_player(player_uuid).await;
+        games.retain(|game| filter.matches_game(game.had_bots));
+        games.sort_by_key(|game| std::cmp::Reverse(game.completed_at));
+        games.truncate(limit as usize);
+        Ok(games.iter().map(build_game_detail_response).collect())
+    }
 }
 
 fn rename_player(game: &mut GameResult, from: &str, to: &str, display_name: Option<&str>) {
@@ -526,6 +546,132 @@ struct PlayerHistoryRow {
 impl PostgresGameHistoryRepository {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
+    }
+
+    /// Reads whole games with a fixed number of queries, newest first.
+    async fn load_games(
+        &self,
+        game_ids: &[String],
+    ) -> Result<Vec<CompletedGameDetailResponse>, StatsError> {
+        let failed = |e: sqlx::Error| StatsError::Repository(e.to_string());
+        let game_rows = sqlx::query(
+            r#"
+            SELECT game_id, room_id, game_number, winner_uuid, started_at, completed_at, had_bots
+            FROM completed_games
+            WHERE game_id = ANY($1)
+            ORDER BY completed_at DESC
+            "#,
+        )
+        .bind(game_ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(failed)?;
+
+        let player_rows = sqlx::query(
+            r#"
+            SELECT
+                game_id,
+                player_uuid,
+                display_name,
+                won,
+                cards_remaining,
+                raw_score,
+                final_score,
+                turns_taken,
+                passes,
+                plays,
+                cards_played,
+                started_first,
+                starting_hand
+            FROM completed_game_players
+            WHERE game_id = ANY($1)
+            ORDER BY player_uuid ASC
+            "#,
+        )
+        .bind(game_ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(failed)?;
+
+        let move_rows = sqlx::query(
+            r#"
+            SELECT game_id, sequence, player_uuid, action_type, cards
+            FROM completed_game_moves
+            WHERE game_id = ANY($1)
+            ORDER BY game_id, sequence ASC
+            "#,
+        )
+        .bind(game_ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(failed)?;
+
+        let mut players: HashMap<String, Vec<CompletedGameDetailPlayer>> = HashMap::new();
+        for row in player_rows {
+            let player_uuid: String = row.get("player_uuid");
+            players
+                .entry(row.get("game_id"))
+                .or_default()
+                .push(CompletedGameDetailPlayer {
+                    is_bot: crate::bot::types::BotPlayer::is_bot_uuid(&player_uuid),
+                    player_uuid,
+                    display_name: row.get("display_name"),
+                    won: row.get("won"),
+                    cards_remaining: row.get::<i16, _>("cards_remaining") as u8,
+                    raw_score: row.get("raw_score"),
+                    final_score: row.get("final_score"),
+                    turns_taken: row.get::<i64, _>("turns_taken") as u32,
+                    passes: row.get::<i64, _>("passes") as u32,
+                    plays: row.get::<i64, _>("plays") as u32,
+                    cards_played: row.get::<i64, _>("cards_played") as u32,
+                    started_first: row.get("started_first"),
+                    starting_hand: row
+                        .get::<Option<serde_json::Value>, _>("starting_hand")
+                        .and_then(|hand| serde_json::from_value(hand).ok()),
+                });
+        }
+
+        let mut moves: HashMap<String, Vec<CompletedGameDetailMove>> = HashMap::new();
+        for row in move_rows {
+            let game_id: String = row.get("game_id");
+            let player_uuid: String = row.get("player_uuid");
+            let display_name = players
+                .get(&game_id)
+                .and_then(|players| players.iter().find(|p| p.player_uuid == player_uuid))
+                .and_then(|player| player.display_name.clone());
+            moves
+                .entry(game_id)
+                .or_default()
+                .push(CompletedGameDetailMove {
+                    sequence: row.get::<i64, _>("sequence") as u32,
+                    is_bot: crate::bot::types::BotPlayer::is_bot_uuid(&player_uuid),
+                    player_uuid,
+                    display_name,
+                    action: match row.get::<String, _>("action_type").as_str() {
+                        "pass" => crate::game::MoveAction::Pass,
+                        _ => crate::game::MoveAction::Play,
+                    },
+                    cards: serde_json::from_value(row.get("cards")).unwrap_or_default(),
+                });
+        }
+
+        Ok(game_rows
+            .into_iter()
+            .map(|row| {
+                let game_id: String = row.get("game_id");
+                CompletedGameDetailResponse {
+                    players: players.remove(&game_id).unwrap_or_default(),
+                    moves: moves.remove(&game_id).unwrap_or_default(),
+                    game_id,
+                    room_id: row.get("room_id"),
+                    game_number: row.get::<i32, _>("game_number") as u32,
+                    winner_uuid: row.get("winner_uuid"),
+                    started_at: row.get("started_at"),
+                    completed_at: row.get("completed_at"),
+                    had_bots: row.get("had_bots"),
+                }
+            })
+            .collect())
     }
 
     async fn get_play_type_breakdown_from_moves(
@@ -974,73 +1120,33 @@ impl GameHistoryRepository for PostgresGameHistoryRepository {
             return Ok(None);
         }
 
-        let game_row = sqlx::query(
+        Ok(self.load_games(&[game_id.to_string()]).await?.pop())
+    }
+
+    async fn get_latest_completed_games_for_player(
+        &self,
+        player_uuid: &str,
+        limit: u32,
+        filter: StatsGameFilter,
+    ) -> Result<Vec<CompletedGameDetailResponse>, StatsError> {
+        let game_ids: Vec<String> = sqlx::query_scalar(
             r#"
-            SELECT game_id, room_id, game_number, winner_uuid, started_at, completed_at, had_bots
-            FROM completed_games
-            WHERE game_id = $1
+            SELECT cg.game_id
+            FROM completed_game_players cgp
+            JOIN completed_games cg ON cg.game_id = cgp.game_id
+            WHERE cgp.player_uuid = $1
+              AND ($2::boolean IS NULL OR cg.had_bots = $2)
+            ORDER BY cg.completed_at DESC
+            LIMIT $3
             "#,
         )
-        .bind(game_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| StatsError::Repository(e.to_string()))?;
-
-        let Some(game_row) = game_row else {
-            return Ok(None);
-        };
-
-        let player_rows = sqlx::query(
-            r#"
-            SELECT
-                player_uuid,
-                display_name,
-                won,
-                cards_remaining,
-                raw_score,
-                final_score,
-                turns_taken,
-                passes,
-                plays,
-                cards_played,
-                started_first,
-                starting_hand
-            FROM completed_game_players
-            WHERE game_id = $1
-            ORDER BY player_uuid ASC
-            "#,
-        )
-        .bind(game_id)
+        .bind(player_uuid)
+        .bind(filter.as_optional_had_bots())
+        .bind(limit as i64)
         .fetch_all(&self.pool)
         .await
         .map_err(|e| StatsError::Repository(e.to_string()))?;
-
-        let move_rows = sqlx::query(
-            r#"
-            SELECT
-                cgm.sequence,
-                cgm.player_uuid,
-                cgp.display_name,
-                cgm.action_type,
-                cgm.cards
-            FROM completed_game_moves cgm
-            LEFT JOIN completed_game_players cgp
-                ON cgp.game_id = cgm.game_id
-               AND cgp.player_uuid = cgm.player_uuid
-            WHERE cgm.game_id = $1
-            ORDER BY cgm.sequence ASC
-            "#,
-        )
-        .bind(game_id)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| StatsError::Repository(e.to_string()))?;
-
-        Ok(Some(game_from_row(
-            &game_row,
-            player_rows.iter().map(player_from_row).collect(),
-            move_rows.iter().map(move_from_row).collect(),
-        )))
+        self.load_games(&game_ids).await
     }
 
     async fn get_games_with_hands(
@@ -1050,10 +1156,9 @@ impl GameHistoryRepository for PostgresGameHistoryRepository {
         before: Option<DateTime<Utc>>,
         limit: u32,
     ) -> Result<Vec<CompletedGameDetailResponse>, StatsError> {
-        let game_rows = sqlx::query(
+        let game_ids: Vec<String> = sqlx::query_scalar(
             r#"
-            SELECT cg.game_id, cg.room_id, cg.game_number, cg.winner_uuid,
-                   cg.started_at, cg.completed_at, cg.had_bots
+            SELECT cg.game_id
             FROM completed_game_players cgp
             JOIN completed_games cg ON cg.game_id = cgp.game_id
             WHERE cgp.player_uuid = $1
@@ -1070,54 +1175,7 @@ impl GameHistoryRepository for PostgresGameHistoryRepository {
         .fetch_all(&self.pool)
         .await
         .map_err(repository_error)?;
-        let ids: Vec<String> = game_rows.iter().map(|row| row.get("game_id")).collect();
-
-        let mut players: HashMap<String, Vec<CompletedGameDetailPlayer>> = HashMap::new();
-        for row in sqlx::query(
-            "SELECT * FROM completed_game_players WHERE game_id = ANY($1) ORDER BY player_uuid",
-        )
-        .bind(&ids)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(repository_error)?
-        {
-            players
-                .entry(row.get("game_id"))
-                .or_default()
-                .push(player_from_row(&row));
-        }
-
-        let mut moves: HashMap<String, Vec<CompletedGameDetailMove>> = HashMap::new();
-        for row in sqlx::query(
-            r#"
-            SELECT game_id, sequence, player_uuid, NULL::text AS display_name, action_type, cards
-            FROM completed_game_moves
-            WHERE game_id = ANY($1)
-            ORDER BY game_id, sequence
-            "#,
-        )
-        .bind(&ids)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(repository_error)?
-        {
-            moves
-                .entry(row.get("game_id"))
-                .or_default()
-                .push(move_from_row(&row));
-        }
-
-        Ok(game_rows
-            .iter()
-            .map(|row| {
-                let id: String = row.get("game_id");
-                game_from_row(
-                    row,
-                    players.remove(&id).unwrap_or_default(),
-                    moves.remove(&id).unwrap_or_default(),
-                )
-            })
-            .collect())
+        self.load_games(&game_ids).await
     }
 
     async fn merge_player(&self, from: &str, to: &str) -> Result<(), StatsError> {
@@ -1222,58 +1280,6 @@ impl GameHistoryRepository for PostgresGameHistoryRepository {
 
 fn repository_error(error: sqlx::Error) -> StatsError {
     StatsError::Repository(error.to_string())
-}
-
-fn game_from_row(
-    row: &PgRow,
-    players: Vec<CompletedGameDetailPlayer>,
-    moves: Vec<CompletedGameDetailMove>,
-) -> CompletedGameDetailResponse {
-    CompletedGameDetailResponse {
-        game_id: row.get("game_id"),
-        room_id: row.get("room_id"),
-        game_number: row.get::<i32, _>("game_number") as u32,
-        winner_uuid: row.get("winner_uuid"),
-        started_at: row.get("started_at"),
-        completed_at: row.get("completed_at"),
-        had_bots: row.get("had_bots"),
-        players,
-        moves,
-    }
-}
-
-fn player_from_row(row: &PgRow) -> CompletedGameDetailPlayer {
-    CompletedGameDetailPlayer {
-        player_uuid: row.get("player_uuid"),
-        display_name: row.get("display_name"),
-        won: row.get("won"),
-        is_bot: crate::bot::types::BotPlayer::is_bot_uuid(&row.get::<String, _>("player_uuid")),
-        cards_remaining: row.get::<i16, _>("cards_remaining") as u8,
-        raw_score: row.get("raw_score"),
-        final_score: row.get("final_score"),
-        turns_taken: row.get::<i64, _>("turns_taken") as u32,
-        passes: row.get::<i64, _>("passes") as u32,
-        plays: row.get::<i64, _>("plays") as u32,
-        cards_played: row.get::<i64, _>("cards_played") as u32,
-        started_first: row.get("started_first"),
-        starting_hand: row
-            .get::<Option<serde_json::Value>, _>("starting_hand")
-            .and_then(|hand| serde_json::from_value(hand).ok()),
-    }
-}
-
-fn move_from_row(row: &PgRow) -> CompletedGameDetailMove {
-    CompletedGameDetailMove {
-        sequence: row.get::<i64, _>("sequence") as u32,
-        player_uuid: row.get("player_uuid"),
-        display_name: row.get("display_name"),
-        is_bot: crate::bot::types::BotPlayer::is_bot_uuid(&row.get::<String, _>("player_uuid")),
-        action: match row.get::<String, _>("action_type").as_str() {
-            "pass" => crate::game::MoveAction::Pass,
-            _ => crate::game::MoveAction::Play,
-        },
-        cards: serde_json::from_value(row.get("cards")).unwrap_or_else(|_| Vec::new()),
-    }
 }
 
 fn build_game_detail_response(game: &GameResult) -> CompletedGameDetailResponse {
@@ -1790,6 +1796,19 @@ mod tests {
 
         repo.record_completed_game(&human_only_game).await.unwrap();
         repo.record_completed_game(&with_bots_game).await.unwrap();
+
+        for (limit, filter, expected) in [
+            (9, StatsGameFilter::All, vec!["room-bot", "room-human"]),
+            (1, StatsGameFilter::All, vec!["room-bot"]),
+            (1, StatsGameFilter::HumanOnly, vec!["room-human"]),
+        ] {
+            let games = repo
+                .get_latest_completed_games_for_player("player-1", limit, filter)
+                .await
+                .unwrap();
+            let rooms: Vec<_> = games.iter().map(|game| game.room_id.as_str()).collect();
+            assert_eq!(rooms, expected);
+        }
 
         let human_only_stats = repo
             .get_player_profile_stats("player-1", "Player 1", StatsGameFilter::HumanOnly)

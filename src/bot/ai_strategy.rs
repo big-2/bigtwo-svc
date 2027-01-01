@@ -77,10 +77,6 @@ impl AiBotStrategy {
         }
     }
 
-    fn allow_pass(game: &Game) -> bool {
-        game.consecutive_passes() < 3 && !game.played_hands().is_empty()
-    }
-
     fn legal_actions(legal_moves: &[Vec<Card>], allow_pass: bool) -> Vec<Vec<String>> {
         let mut legal_actions: Vec<Vec<String>> = legal_moves
             .iter()
@@ -99,7 +95,7 @@ impl AiBotStrategy {
         player_uuid: &str,
     ) -> Option<PredictRequest> {
         let legal_moves = BasicBotStrategy::find_legal_moves_for_bot_turn(game, player_uuid);
-        let allow_pass = Self::allow_pass(game);
+        let allow_pass = game.can_pass();
         let legal_actions = Self::legal_actions(&legal_moves, allow_pass);
         self.build_request(game, player_uuid, legal_actions, allow_pass)
     }
@@ -246,7 +242,7 @@ impl BotStrategy for AiBotStrategy {
         }
 
         let legal_moves = BasicBotStrategy::find_legal_moves_for_bot_turn(game, bot_uuid);
-        let allow_pass = Self::allow_pass(game);
+        let allow_pass = game.can_pass();
         let legal_actions = Self::legal_actions(&legal_moves, allow_pass);
 
         let legal_move_keys: HashSet<String> = legal_moves

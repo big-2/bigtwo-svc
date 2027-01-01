@@ -35,10 +35,12 @@ pub enum GameError {
     GameAlreadyFinished,
     #[error("Invalid played cards")]
     InvalidPlayedCards,
-    #[error("Cannot pass - must play cards (3 consecutive passes)")]
+    #[error("Cannot pass - must play cards when leading")]
     CannotPass,
     #[error("Player does not own card: {0}")]
     CardNotOwned(Card),
+    #[error("Card played more than once: {0}")]
+    DuplicateCard(Card),
     #[error("Hand construction error")]
     HandError(HandError),
     #[error("First turn must include the 3 of diamonds")]
@@ -58,6 +60,7 @@ impl GameError {
             GameError::InvalidPlayedCards => "That play doesn't beat the cards on the table.",
             GameError::CannotPass => "You lead this round, so you must play cards.",
             GameError::CardNotOwned(_) => "You don't have one of those cards.",
+            GameError::DuplicateCard(_) => "You can't play the same card twice.",
             GameError::HandError(_) => "Those cards don't form a valid hand.",
             GameError::FirstTurnMustIncludeThreeOfDiamonds => "The first play must include the 3♦.",
             GameError::StorageError(_) | GameError::UnreadableState(_) => {
@@ -182,7 +185,7 @@ impl Game {
     }
 
     fn handle_pass(&mut self) -> Result<bool, GameError> {
-        if self.consecutive_passes >= 3 {
+        if !self.can_pass() {
             return Err(GameError::CannotPass);
         }
 
@@ -198,6 +201,7 @@ impl Game {
     }
 
     fn handle_card_play(&mut self, cards: &[Card]) -> Result<bool, GameError> {
+        Self::validate_no_repeated_cards(cards)?;
         let new_hand = Hand::from_cards(cards).map_err(GameError::HandError)?;
 
         self.validate_card_play(&new_hand, cards)?;
@@ -210,6 +214,15 @@ impl Game {
         }
 
         Ok(player_won)
+    }
+
+    fn validate_no_repeated_cards(cards: &[Card]) -> Result<(), GameError> {
+        for (i, card) in cards.iter().enumerate() {
+            if cards[..i].contains(card) {
+                return Err(GameError::DuplicateCard(*card));
+            }
+        }
+        Ok(())
     }
 
     fn validate_card_play(&self, new_hand: &Hand, _cards: &[Card]) -> Result<(), GameError> {
@@ -318,6 +331,12 @@ impl Game {
 
     pub fn consecutive_passes(&self) -> usize {
         self.consecutive_passes
+    }
+
+    /// Whether the player to act may pass. Whoever leads, on the opening turn or after
+    /// everyone else passed, must play cards.
+    pub fn can_pass(&self) -> bool {
+        self.consecutive_passes < 3 && !self.played_hands.is_empty()
     }
 
     pub fn last_played_cards(&self) -> Vec<Card> {
@@ -1510,5 +1529,68 @@ mod tests {
         assert_eq!(moves[1].player_uuid, "bob-uuid");
         assert_eq!(moves[1].action, MoveAction::Pass);
         assert!(moves[1].cards.is_empty());
+    }
+
+    fn opening_game() -> Game {
+        let card = |text: &str| Card::from_string(text).unwrap();
+        Game::new_game_with_cards(
+            "test".to_string(),
+            [
+                ("alice", ["3D", "3H", "4H"]),
+                ("bob", ["6C", "6D", "7H"]),
+                ("charlie", ["8C", "8D", "9H"]),
+                ("david", ["TC", "TD", "JH"]),
+            ]
+            .map(|(id, cards)| (id.to_string(), id.to_string(), cards.map(card).to_vec()))
+            .to_vec(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn test_repeated_card_is_rejected() {
+        let mut game = opening_game();
+        let three = Card::new(Rank::Three, Suit::Diamonds);
+        let other_three = Card::new(Rank::Three, Suit::Hearts);
+
+        for cards in [vec![three, three], vec![three, other_three, three]] {
+            assert!(matches!(
+                game.play_cards("alice", &cards),
+                Err(GameError::DuplicateCard(card)) if card == three
+            ));
+        }
+        assert!(game.move_log().is_empty());
+        assert_eq!(game.current_player_turn(), "alice");
+        assert_eq!(game.players()[0].cards.len(), 3);
+
+        // Also after the opening turn, where the pair would beat the table.
+        game.play_cards("alice", &[three, other_three]).unwrap();
+        let six = Card::new(Rank::Six, Suit::Clubs);
+        assert!(matches!(
+            game.play_cards("bob", &[six, six]),
+            Err(GameError::DuplicateCard(card)) if card == six
+        ));
+    }
+
+    #[test]
+    fn test_opening_player_cannot_pass() {
+        let mut game = opening_game();
+
+        assert!(!game.can_pass());
+        assert!(matches!(
+            game.play_cards("alice", &[]),
+            Err(GameError::CannotPass)
+        ));
+        assert!(game.move_log().is_empty());
+        assert_eq!(game.current_player_turn(), "alice");
+        assert!(matches!(
+            game.play_cards("alice", &[Card::new(Rank::Four, Suit::Hearts)]),
+            Err(GameError::FirstTurnMustIncludeThreeOfDiamonds)
+        ));
+
+        game.play_cards("alice", &[Card::new(Rank::Three, Suit::Diamonds)])
+            .unwrap();
+        assert!(game.can_pass());
+        game.play_cards("bob", &[]).unwrap();
     }
 }
