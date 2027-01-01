@@ -78,7 +78,8 @@ impl TokenConfig {
         })
         .map_err(|e| {
             debug!(error = %e, "Failed to decode JWT token");
-            AppError::JwtError(e.to_string())
+            // A 401, so that clients drop the token and start a new session.
+            AppError::Unauthorized("Session is not valid".to_string())
         })
     }
 }
@@ -116,7 +117,7 @@ mod tests {
     fn test_invalid_token() {
         let config = TokenConfig::new();
         let result = config.validate_token("invalid.token.here");
-        assert!(matches!(result, Err(AppError::JwtError(_))));
+        assert!(matches!(result, Err(AppError::Unauthorized(_))));
     }
 
     #[test]

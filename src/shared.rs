@@ -390,7 +390,8 @@ pub enum AppError {
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let (status, error_message) = match self {
-            AppError::JwtError(msg) => (StatusCode::BAD_REQUEST, msg),
+            // Only from creating a token, which the caller has no part in.
+            AppError::JwtError(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg),
             AppError::Unauthorized(msg) => (StatusCode::UNAUTHORIZED, msg),
             AppError::DatabaseError(msg) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
